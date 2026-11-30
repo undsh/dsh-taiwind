@@ -1,6 +1,6 @@
 import { createRequire } from "node:module";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, readdir, realpath, rename, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, realpath, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import process from "node:process";
@@ -23,13 +23,18 @@ const BOOT_HINT = "Loading appearance…";
 const CACHE_DIRECTORY = "taiwind";
 const CACHE_STYLESHEET_FILE = "styles.css";
 /**
+* 按输入摘要寻址的历史产物目录。同一份代码会有多种插件图形态（懒加载插件晚到），
+* 只留一份 `styles.css` 时下次启动的首编永远对不上，所以每种形态各存一份。
+*/
+const CACHE_VARIANTS_DIRECTORY = "variants";
+/**
 * 首屏覆盖层的最长等待。覆盖层只用 CSS 动画淡出，不需要脚本：
 * 编译还没就绪时，界面在被遮住的状态下先画出来，到点自动揭晓。
 */
 const BOOT_REVEAL_DELAY_MS = 4e3;
 //#endregion
 //#region src/cache.ts
-const signaturePattern = /^\/\* dsh-taiwind stylesheet signature: ([0-9a-f]{64}) \*\/\n/;
+const headerPattern = /^\/\* dsh-taiwind stylesheet digest: ([0-9a-f]{64}) \*\/\n(?:\/\* dsh-taiwind stylesheet entries: (\{[^\n]*\}) \*\/\n)?/;
 /**
 * 编译产物落盘目录，默认 `~/.dsh/taiwind`。`$DSH_HOME` 的优先级与官方
 * `dsh-home-paths` 一致（显式配置 > `$DSH_HOME` > `~/.dsh`）。
@@ -42,31 +47,82 @@ function stylesCacheDirectory() {
 function stylesCachePath() {
 	return join(stylesCacheDirectory(), CACHE_STYLESHEET_FILE);
 }
-/**
-* 读取上次编译的样式，用于首屏直接内联：有缓存就不必等本次编译。
-* 签名写在首行注释里，样式与签名同进同出，不存在「样式换了、签名还是旧的」这种半写状态。
-*/
-async function readStylesCache() {
+/** 按输入摘要寻址的历史产物目录：同一份代码的多种插件图形态各存一份。 */
+function stylesVariantsDirectory() {
+	return join(stylesCacheDirectory(), CACHE_VARIANTS_DIRECTORY);
+}
+function serialize(entry) {
+	return `/* dsh-taiwind stylesheet digest: ${entry.digest} */\n/* dsh-taiwind stylesheet entries: ${JSON.stringify(entry.entries)} */\n${entry.css}`;
+}
+async function readEntry(path) {
 	try {
-		const content = await readFile(stylesCachePath(), "utf8");
-		const match = signaturePattern.exec(content);
-		if (!match) return void 0;
-		const css = content.slice(match[0].length);
-		return css ? {
-			signature: match[1],
-			css
-		} : void 0;
+		const content = await readFile(path, "utf8");
+		const match = headerPattern.exec(content);
+		const css = match ? content.slice(match[0].length) : "";
+		if (!match || !css) return void 0;
+		return {
+			digest: match[1],
+			css,
+			entries: match[2] ? JSON.parse(match[2]) : {}
+		};
 	} catch {
 		return;
 	}
 }
+/**
+* 读取上次编译的产物，用于首屏直接内联：有缓存就不必等本次编译。
+* 摘要写在首行注释里，样式与摘要同进同出，不存在「样式换了、摘要还是旧的」这种半写状态。
+*/
+async function readStylesCache() {
+	return readEntry(stylesCachePath());
+}
+/**
+* 按输入摘要找可复用的产物：先精确命中，再退到「条目集合是本次超集」的历史产物
+* —— 懒加载插件晚到会让本次启动只看到半张图，那份产物扫过的类名必然覆盖本次所需。
+* 超集复用要求每个当前条目的产物摘要一致：条目没变但产物变了不能复用。
+*/
+async function readStylesVariant(digest, entries) {
+	const latest = await readStylesCache();
+	if (latest?.digest === digest) return latest.css;
+	const directory = stylesVariantsDirectory();
+	let names;
+	try {
+		names = (await readdir(directory)).filter((name) => name.endsWith(".css"));
+	} catch {
+		return;
+	}
+	const candidates = [];
+	for (const name of names) {
+		const candidate = await readEntry(join(directory, name));
+		if (candidate) candidates.push(candidate);
+	}
+	const chosen = candidates.find((candidate) => candidate.digest === digest) ?? candidates.sort((a, b) => Object.keys(a.entries).length - Object.keys(b.entries).length).find((candidate) => Object.entries(entries).every(([id, hash]) => candidate.entries[id] === hash));
+	if (!chosen) return void 0;
+	await utimes(join(directory, `${chosen.digest}.css`), /* @__PURE__ */ new Date(), /* @__PURE__ */ new Date()).catch(() => void 0);
+	return chosen.css;
+}
 /** 写入编译产物：先写同目录临时文件再原子替换，读到的永远是完整文件。 */
 async function writeStylesCache(entry) {
-	const path = stylesCachePath();
-	await mkdir(stylesCacheDirectory(), { recursive: true });
+	await write(stylesCachePath(), entry);
+	await write(join(stylesVariantsDirectory(), `${entry.digest}.css`), entry);
+	await pruneStylesVariants();
+}
+async function write(path, entry) {
+	await mkdir(dirname(path), { recursive: true });
 	const temporary = `${path}.${process.pid}.tmp`;
-	await writeFile(temporary, `/* dsh-taiwind stylesheet signature: ${entry.signature} */\n${entry.css}`);
+	await writeFile(temporary, serialize(entry));
 	await rename(temporary, path);
+}
+/** 历史产物只留最近使用的若干份；缓存是加速手段，不该无限占盘。 */
+async function pruneStylesVariants() {
+	const directory = stylesVariantsDirectory();
+	const names = (await readdir(directory)).filter((name) => name.endsWith(".css"));
+	if (names.length <= 8) return;
+	const files = await Promise.all(names.map(async (name) => ({
+		name,
+		mtime: (await stat(join(directory, name))).mtimeMs
+	})));
+	await Promise.all(files.sort((a, b) => b.mtime - a.mtime).slice(8).map(({ name }) => rm(join(directory, name), { force: true })));
 }
 //#endregion
 //#region src/compiler.ts
@@ -74,7 +130,19 @@ const configNamePattern = /^(?:tailwind|taiwind)\.config\.[^.]+$/;
 const configPattern = /^(?:tailwind|taiwind)\.config\.[cm]?js$/;
 const bundlePattern = /\.[cm]?js$/;
 const nodeRequire = createRequire(import.meta.url);
-let cached;
+/**
+* 进程内只留最近几个摘要的产物。一次启动里插件图会变好几次（懒加载插件晚到），
+* 单槽缓存会被来回顶掉，所以按摘要寻址；它只是「同一摘要别重复查盘」的优化，
+* 磁盘查找每次都做，不能圈进「只有第一次才允许查」的分支里。
+*/
+const memoryCache = /* @__PURE__ */ new Map();
+const memoryCacheLimit = 4;
+function remember(digest, css) {
+	memoryCache.delete(digest);
+	memoryCache.set(digest, css);
+	const oldest = memoryCache.keys().next();
+	if (memoryCache.size > memoryCacheLimit && !oldest.done) memoryCache.delete(oldest.value);
+}
 async function nativeModule(configPath, root) {
 	const extension = extname(configPath);
 	if (extension === ".mjs") return true;
@@ -219,7 +287,8 @@ async function compilePlugins(entries, onWarning) {
 	const merged = { theme: { extend } };
 	const owners = /* @__PURE__ */ new Map();
 	const aliases = /* @__PURE__ */ new Map();
-	const seen = /* @__PURE__ */ new Set();
+	const scanned = /* @__PURE__ */ new Map();
+	const entryDigests = {};
 	const stylesheets = /* @__PURE__ */ new Map();
 	const cssImports = [];
 	const cssDefinitions = /* @__PURE__ */ new Map();
@@ -328,18 +397,25 @@ async function compilePlugins(entries, onWarning) {
 		const path = await realpath(resolve(entry.path));
 		const root = await packageRoot(path, entry.id);
 		hash.update(JSON.stringify([entry.id, path]));
+		const owned = createHash("sha256").update(JSON.stringify([entry.id, path]));
 		for (const file of await bundles(dirname(path))) {
-			if (seen.has(file)) continue;
-			seen.add(file);
-			const info = await stat(file);
-			hash.update(JSON.stringify([
-				file,
-				info.mtimeMs,
-				info.ctimeMs,
-				info.size
-			]));
-			bundleFiles.push(file);
+			let item = scanned.get(file);
+			if (!item) {
+				const content = await readFile(file, "utf8");
+				item = {
+					content,
+					contentHash: createHash("sha256").update(content).digest("hex")
+				};
+				scanned.set(file, item);
+				hash.update(JSON.stringify([file, item.contentHash]));
+				bundleFiles.push({
+					file,
+					content
+				});
+			}
+			owned.update(JSON.stringify([file, item.contentHash]));
 		}
+		entryDigests[entry.id] = owned.digest("hex");
 		const stylesheet = await cssEntry(root, entry.id);
 		if (stylesheet) {
 			cssImports.push(await loadCss(stylesheet, root, entry.id));
@@ -358,12 +434,25 @@ async function compilePlugins(entries, onWarning) {
 	hash.update(JSON.stringify([theme, utilities]));
 	const digest = hash.digest("hex");
 	for (const warning of warnings) onWarning?.(warning);
-	if (cached?.signature === digest) return cached.css;
-	const sources = [];
-	for (const file of bundleFiles) sources.push({
-		content: await readFile(file, "utf8"),
+	const remembered = memoryCache.get(digest);
+	if (remembered) return {
+		css: remembered,
+		digest,
+		entries: entryDigests
+	};
+	const stored = await readStylesVariant(digest, entryDigests);
+	if (stored) {
+		remember(digest, stored);
+		return {
+			css: stored,
+			digest,
+			entries: entryDigests
+		};
+	}
+	const sources = bundleFiles.map(({ file, content }) => ({
+		content,
 		extension: extname(file).slice(1)
-	});
+	}));
 	const candidates = new Scanner({}).scanFiles(sources);
 	const compiler = await compile(`@layer theme, base, components, utilities;\n@layer theme {\n${theme}\n}\n${cssImports.map((path) => `@import ${JSON.stringify(path.replaceAll("\\", "/"))};`).join("\n")}\n@layer utilities {\n${utilities}\n}\n@config "dsh-taiwind:merged";`, {
 		loadModule: async (id) => {
@@ -387,11 +476,12 @@ async function compilePlugins(entries, onWarning) {
 	});
 	if (compiler.sources.length || compiler.root !== null && compiler.root !== "none") throw new Error("Tailwind source(...) directory scanning is not supported; file candidates come from client bundles");
 	const css = compiler.build(candidates);
-	cached = {
-		signature: digest,
-		css
+	remember(digest, css);
+	return {
+		css,
+		digest,
+		entries: entryDigests
 	};
-	return css;
 }
 //#endregion
 //#region src/index.ts
@@ -441,12 +531,10 @@ async function apply(ctx) {
 	let pending;
 	let lastError = "";
 	let lastCacheError = "";
-	const persist = async (signature, content) => {
+	const etagOf = (value) => `"${createHash("sha256").update(value).digest("hex")}"`;
+	const persist = async (entry) => {
 		try {
-			await writeStylesCache({
-				signature,
-				css: content
-			});
+			await writeStylesCache(entry);
 		} catch (error) {
 			if (disposed) return;
 			const message = error instanceof Error ? error.message : String(error);
@@ -472,9 +560,9 @@ async function apply(ctx) {
 				const compiled = await compilePlugins(entries, (message) => warnings.push(message));
 				if (disposed) return;
 				if (generation !== current) continue;
-				css = compiled;
-				etag = `"${createHash("sha256").update(compiled).digest("hex")}"`;
-				persist(etag.slice(1, -1), compiled);
+				css = compiled.css;
+				etag = etagOf(compiled.css);
+				persist(compiled);
 				const warning = warnings.join("\n");
 				if (warning && warning !== lastError) ctx.logger.warn(`${PLUGIN_ID}: ${warning}`);
 				lastError = warning;
@@ -562,7 +650,7 @@ async function apply(ctx) {
 		const entry = await readStylesCache();
 		if (!disposed && entry && !css) {
 			css = entry.css;
-			etag = `"${entry.signature}"`;
+			etag = etagOf(entry.css);
 		}
 	} catch (error) {
 		fail(error);

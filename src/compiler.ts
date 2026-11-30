@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url'
 import { Scanner } from '@tailwindcss/oxide'
 import postcss from 'postcss'
 import { compile } from 'tailwindcss'
+import { readStylesVariant } from './cache'
 
 type Data = string | number | boolean | null | Data[] | { [key: string]: Data }
 interface ObjectData { [key: string]: Data }
@@ -15,7 +16,22 @@ const configNamePattern = /^(?:tailwind|taiwind)\.config\.[^.]+$/
 const configPattern = /^(?:tailwind|taiwind)\.config\.[cm]?js$/
 const bundlePattern = /\.[cm]?js$/
 const nodeRequire = createRequire(import.meta.url)
-let cached: { signature: string, css: string } | undefined
+
+/**
+ * 进程内只留最近几个摘要的产物。一次启动里插件图会变好几次（懒加载插件晚到），
+ * 单槽缓存会被来回顶掉，所以按摘要寻址；它只是「同一摘要别重复查盘」的优化，
+ * 磁盘查找每次都做，不能圈进「只有第一次才允许查」的分支里。
+ */
+const memoryCache = new Map<string, string>()
+const memoryCacheLimit = 4
+
+function remember(digest: string, css: string): void {
+  memoryCache.delete(digest)
+  memoryCache.set(digest, css)
+  const oldest = memoryCache.keys().next()
+  if (memoryCache.size > memoryCacheLimit && !oldest.done)
+    memoryCache.delete(oldest.value)
+}
 
 async function nativeModule(configPath: string, root: string): Promise<boolean> {
   const extension = extname(configPath)
@@ -194,14 +210,23 @@ async function cssEntry(root: string, owner: string): Promise<string | undefined
   return path
 }
 
-export async function compilePlugins(entries: { id: string, path: string }[], onWarning?: (message: string) => void): Promise<string> {
+export interface CompiledStyles {
+  css: string
+  /** 编译输入的摘要：插件图、产物内容、样式表与 Tailwind 主题全部参与。 */
+  digest: string
+  /** 每个插件条目及其产物集合的摘要，落盘后用于「条目超集」复用。 */
+  entries: Record<string, string>
+}
+
+export async function compilePlugins(entries: { id: string, path: string }[], onWarning?: (message: string) => void): Promise<CompiledStyles> {
   const hash = createHash('sha256')
-  const bundleFiles: string[] = []
+  const bundleFiles: { file: string, content: string }[] = []
   const extend: ObjectData = Object.create(null)
   const merged: ObjectData = { theme: { extend } }
   const owners = new Map<string, string>()
   const aliases = new Map<string, { value: string, owner: string }>()
-  const seen = new Set<string>()
+  const scanned = new Map<string, { content: string, contentHash: string }>()
+  const entryDigests: Record<string, string> = {}
   const stylesheets = new Map<string, string>()
   const cssImports: string[] = []
   const cssDefinitions = new Map<string, { value: string, owner: string }>()
@@ -316,15 +341,21 @@ export async function compilePlugins(entries: { id: string, path: string }[], on
     const path = await realpath(resolve(entry.path))
     const root = await packageRoot(path, entry.id)
     hash.update(JSON.stringify([entry.id, path]))
-    // ponytail: 巡检只做 stat，内容没变就不读产物、不跑 Tailwind；改动时 mtime/ctime/size 必变。
+    const owned = createHash('sha256').update(JSON.stringify([entry.id, path]))
+    // ponytail: 摘要按产物内容寻址，不看 mtime —— cp -p、从备份恢复这类「内容变了时间戳更旧」
+    // 或者「时间戳变了内容没变」都不会误判。读到的内容直接交给扫描器，命中与否都只读一遍。
     for (const file of await bundles(dirname(path))) {
-      if (seen.has(file))
-        continue
-      seen.add(file)
-      const info = await stat(file)
-      hash.update(JSON.stringify([file, info.mtimeMs, info.ctimeMs, info.size]))
-      bundleFiles.push(file)
+      let item = scanned.get(file)
+      if (!item) {
+        const content = await readFile(file, 'utf8')
+        item = { content, contentHash: createHash('sha256').update(content).digest('hex') }
+        scanned.set(file, item)
+        hash.update(JSON.stringify([file, item.contentHash]))
+        bundleFiles.push({ file, content })
+      }
+      owned.update(JSON.stringify([file, item.contentHash]))
     }
+    entryDigests[entry.id] = owned.digest('hex')
     const stylesheet = await cssEntry(root, entry.id)
     if (stylesheet) {
       cssImports.push(await loadCss(stylesheet, root, entry.id))
@@ -349,11 +380,15 @@ export async function compilePlugins(entries: { id: string, path: string }[], on
   const digest = hash.digest('hex')
   for (const warning of warnings)
     onWarning?.(warning)
-  if (cached?.signature === digest)
-    return cached.css
-  const sources: { content: string, extension: string }[] = []
-  for (const file of bundleFiles)
-    sources.push({ content: await readFile(file, 'utf8'), extension: extname(file).slice(1) })
+  const remembered = memoryCache.get(digest)
+  if (remembered)
+    return { css: remembered, digest, entries: entryDigests }
+  const stored = await readStylesVariant(digest, entryDigests)
+  if (stored) {
+    remember(digest, stored)
+    return { css: stored, digest, entries: entryDigests }
+  }
+  const sources = bundleFiles.map(({ file, content }) => ({ content, extension: extname(file).slice(1) }))
   const scanner = new Scanner({})
   const candidates = scanner.scanFiles(sources)
   const imports = cssImports.map(path => `@import ${JSON.stringify(path.replaceAll('\\', '/'))};`).join('\n')
@@ -374,6 +409,6 @@ export async function compilePlugins(entries: { id: string, path: string }[], on
   if (compiler.sources.length || (compiler.root !== null && compiler.root !== 'none'))
     throw new Error('Tailwind source(...) directory scanning is not supported; file candidates come from client bundles')
   const css = compiler.build(candidates)
-  cached = { signature: digest, css }
-  return css
+  remember(digest, css)
+  return { css, digest, entries: entryDigests }
 }
