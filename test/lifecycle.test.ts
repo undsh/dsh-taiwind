@@ -1,5 +1,7 @@
 import type { ClientContext } from '../src/client/types'
+import type { CompiledStyles } from '../src/compiler'
 import type { HostContext } from '../src/types'
+import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -13,13 +15,15 @@ import { apply } from '../src/index'
 vi.mock('../src/compiler', () => ({ compilePlugins: vi.fn() }))
 
 const compile = vi.mocked(compilePlugins)
+/** `compilePlugins` 现在返回产物加输入摘要；用例只关心 CSS，摘要按内容派生即可。 */
+const styles = (css: string, entries: Record<string, string> = {}) => ({ css, digest: createHash('sha256').update(css).digest('hex'), entries })
 const disposers: (() => void)[] = []
 let dshHome = ''
 const originalHome = process.env.DSH_HOME
 
 beforeEach(async () => {
   vi.useFakeTimers()
-  compile.mockReset().mockResolvedValue('.w-full { width: 100%; }')
+  compile.mockReset().mockResolvedValue(styles('.w-full { width: 100%; }'))
   // 每个用例用独立的 `$DSH_HOME`，避免磁盘缓存互相污染。
   dshHome = await mkdtemp(join(tmpdir(), 'dsh-taiwind-home-'))
   process.env.DSH_HOME = dshHome
@@ -92,7 +96,7 @@ it('serves one authenticated stylesheet, updates its ETag, and keeps serving cac
   const warn = vi.fn()
   compile.mockImplementation(async (_entries, onWarning) => {
     onWarning?.('Tailwind CSS conflict at --color-brand: first and second; merging in plugin order')
-    return '.w-full { width: 100%; }'
+    return styles('.w-full { width: 100%; }')
   })
   const rejection = vi.fn((): number | undefined => undefined)
   const ctx = {
@@ -154,7 +158,7 @@ it('serves one authenticated stylesheet, updates its ETag, and keeps serving cac
   // 编译结果落盘到 `$DSH_HOME/taiwind/styles.css`，签名写在首行注释里。
   await vi.waitFor(async () => {
     const cached = await readFile(stylesCachePath(), 'utf8')
-    expect(cached).toContain('dsh-taiwind stylesheet signature:')
+    expect(cached).toContain('dsh-taiwind stylesheet digest:')
     expect(cached).toContain('.w-full')
   })
 
@@ -178,7 +182,7 @@ it('serves one authenticated stylesheet, updates its ETag, and keeps serving cac
 
   // 插件卸载：图变成空，事件一到立刻重编，不需要任何定时器。
   entries = []
-  compile.mockResolvedValue('.w-xl { width: 36rem; }')
+  compile.mockResolvedValue(styles('.w-xl { width: 36rem; }'))
   graphChanged()
   await vi.advanceTimersByTimeAsync(0)
   expect(compile).toHaveBeenLastCalledWith([], expect.any(Function))
@@ -249,7 +253,7 @@ it('shows a non-blocking CSS veil when the first compilation fails with no cache
   expect(warn).toHaveBeenCalledWith(expect.stringContaining('multiple main.css entries found'))
 
   // 下一次重编译由图变化事件触发。
-  compile.mockResolvedValue('.w-full { width: 100%; }')
+  compile.mockResolvedValue(styles('.w-full { width: 100%; }'))
   graphChanged()
   await vi.advanceTimersByTimeAsync(0)
   expect((await request()).status).toBe(200)
@@ -258,7 +262,7 @@ it('shows a non-blocking CSS veil when the first compilation fails with no cache
 
 it('holds a stylesheet request during the first compile instead of failing it', async () => {
   let route: any
-  let resolve!: (value: string) => void
+  let resolve!: (value: CompiledStyles) => void
   compile.mockReturnValueOnce(new Promise((done) => {
     resolve = done
   }))
@@ -290,7 +294,7 @@ it('holds a stylesheet request during the first compile instead of failing it', 
     end(value?: string) { body = value },
   }) as Promise<void>
   expect(status).toBe(0)
-  resolve('.w-full { width: 100%; }')
+  resolve(styles('.w-full { width: 100%; }'))
   await activation
   await response
   expect(status).toBe(200)
@@ -300,7 +304,7 @@ it('holds a stylesheet request during the first compile instead of failing it', 
 it('recompiles as soon as a client bundle is rebuilt', async () => {
   let route: any
   let rebuilt: ((id: string, rev: string) => void) | undefined
-  compile.mockResolvedValueOnce('.boot { color: red; }')
+  compile.mockResolvedValueOnce(styles('.boot { color: red; }'))
   const ctx = {
     effect(callback: () => () => void) { disposers.push(callback()) },
     on() {},
@@ -335,7 +339,7 @@ it('recompiles as soon as a client bundle is rebuilt', async () => {
   }
   expect(await body()).toContain('.boot')
 
-  compile.mockResolvedValue('.rebuilt { color: blue; }')
+  compile.mockResolvedValue(styles('.rebuilt { color: blue; }'))
   rebuilt?.('first', 'rev-2')
   await vi.advanceTimersByTimeAsync(0)
   expect(await body()).toContain('.rebuilt')
@@ -346,7 +350,7 @@ it('recompiles on plugin install and uninstall, without any polling', async () =
   let graphChanged = (): void => {}
   let rebuilt = (): void => {}
   let entries = [{ id: 'first', rev: 'rev-1' }]
-  compile.mockResolvedValue('.w-full { width: 100%; }')
+  compile.mockResolvedValue(styles('.w-full { width: 100%; }'))
   const ctx = {
     effect(callback: () => () => void) { disposers.push(callback()) },
     on() {},
@@ -390,7 +394,7 @@ it('recompiles on plugin install and uninstall, without any polling', async () =
   expect(vi.getTimerCount()).toBe(0)
 
   // 安装插件：图新增一行，graph 事件触发一次重编，接口立刻带上新样式。
-  compile.mockResolvedValue('.w-xl { width: 36rem; }')
+  compile.mockResolvedValue(styles('.w-xl { width: 36rem; }'))
   entries = [{ id: 'first', rev: 'rev-1' }, { id: 'notes', rev: 'rev-1' }]
   graphChanged()
   await vi.advanceTimersByTimeAsync(0)
@@ -411,7 +415,7 @@ it('recompiles on plugin install and uninstall, without any polling', async () =
   expect(await body()).toContain('.w-xl')
 
   // 卸载插件：图回到一行，同样由事件触发重编。
-  compile.mockResolvedValue('.w-grid { display: grid; }')
+  compile.mockResolvedValue(styles('.w-grid { display: grid; }'))
   entries = [{ id: 'first', rev: 'rev-1' }]
   graphChanged()
   await vi.advanceTimersByTimeAsync(0)
@@ -419,7 +423,7 @@ it('recompiles on plugin install and uninstall, without any polling', async () =
   expect(await body()).toContain('.w-grid')
 
   // 产物重建不走 graph、只报 rebuilt：同样必须重编。
-  compile.mockResolvedValue('.w-sr { position: absolute; }')
+  compile.mockResolvedValue(styles('.w-sr { position: absolute; }'))
   entries = [{ id: 'first', rev: 'rev-2' }]
   rebuilt()
   await vi.advanceTimersByTimeAsync(0)
@@ -433,7 +437,7 @@ it('recompiles on plugin install and uninstall, without any polling', async () =
   expect(await body()).toContain('.w-sr')
 
   // 签名/配置修好后，下一次事件立刻恢复。
-  compile.mockResolvedValue('.w-max { width: max-content; }')
+  compile.mockResolvedValue(styles('.w-max { width: max-content; }'))
   entries = [{ id: 'first', rev: 'rev-4' }]
   rebuilt()
   await vi.advanceTimersByTimeAsync(0)
@@ -443,7 +447,7 @@ it('recompiles on plugin install and uninstall, without any polling', async () =
 })
 
 it('discards stale compilation when the graph changes during activation', async () => {
-  let resolve!: (value: string) => void
+  let resolve!: (value: CompiledStyles) => void
   compile.mockReturnValueOnce(new Promise((done) => {
     resolve = done
   }))
@@ -468,7 +472,7 @@ it('discards stale compilation when the graph changes during activation', async 
   const activation = apply(ctx)
   entries = []
   changed()
-  resolve('.removed {}')
+  resolve(styles('.removed {}'))
   await activation
   expect(compile).toHaveBeenCalledTimes(2)
   expect(compile).toHaveBeenLastCalledWith([], expect.any(Function))
@@ -478,7 +482,8 @@ it('discards stale compilation when the graph changes during activation', async 
 })
 
 it('serves the on-disk cache on a cold start even when compilation fails', async () => {
-  await writeStylesCache({ signature: 'a'.repeat(64), css: '.cached { color: red; }' })
+  const cached = '.cached { color: red; }'
+  await writeStylesCache({ digest: 'a'.repeat(64), css: cached, entries: {} })
   let route: any
   let inject: any
   compile.mockRejectedValue(new Error('boom'))
@@ -518,7 +523,8 @@ it('serves the on-disk cache on a cold start even when compilation fails', async
   })
   expect(status).toBe(200)
   expect(body).toContain('.cached')
-  expect(headers.ETag).toBe(`"${'a'.repeat(64)}"`)
+  // ETag 只跟产物内容有关：磁盘缓存和本轮编译拿到同一份 CSS 时是同一个值。
+  expect(headers.ETag).toBe(`"${styles(cached).digest}"`)
 })
 
 it('hands a cold-start veil over to a real style on the first successful fetch', async () => {

@@ -17,6 +17,13 @@ export const CACHE_DIRECTORY = 'taiwind'
 export const CACHE_STYLESHEET_FILE = 'styles.css'
 
 /**
+ * 按输入摘要寻址的历史产物目录。同一份代码会有多种插件图形态（懒加载插件晚到），
+ * 只留一份 `styles.css` 时下次启动的首编永远对不上，所以每种形态各存一份。
+ */
+export const CACHE_VARIANTS_DIRECTORY = 'variants'
+export const CACHE_VARIANTS_KEPT = 8
+
+/**
  * 首屏覆盖层的最长等待。覆盖层只用 CSS 动画淡出，不需要脚本：
  * 编译还没就绪时，界面在被遮住的状态下先画出来，到点自动揭晓。
  */

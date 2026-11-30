@@ -1,3 +1,4 @@
+import type { StylesCacheEntry } from './cache'
 import type { HostContext } from './types'
 import { createHash } from 'node:crypto'
 import { readStylesCache, stylesCachePath, writeStylesCache } from './cache'
@@ -51,10 +52,13 @@ export async function apply(ctx: HostContext): Promise<void> {
   let lastError = ''
   let lastCacheError = ''
 
-  const persist = async (signature: string, content: string): Promise<void> => {
+  // ETag 只跟产物内容有关：磁盘缓存和本轮编译拿到同一份 CSS 时必须是同一个值。
+  const etagOf = (value: string): string => `"${createHash('sha256').update(value).digest('hex')}"`
+
+  const persist = async (entry: StylesCacheEntry): Promise<void> => {
     // 落盘失败只影响下次冷启动的首屏速度，绝不阻断本次下发。
     try {
-      await writeStylesCache({ signature, css: content })
+      await writeStylesCache(entry)
     }
     catch (error) {
       if (disposed)
@@ -85,10 +89,10 @@ export async function apply(ctx: HostContext): Promise<void> {
           return
         if (generation !== current)
           continue
-        css = compiled
-        etag = `"${createHash('sha256').update(compiled).digest('hex')}"`
+        css = compiled.css
+        etag = etagOf(compiled.css)
         // 落盘不阻塞下发：写失败只影响下次冷启动的首屏速度。
-        void persist(etag.slice(1, -1), compiled)
+        void persist(compiled)
         const warning = warnings.join('\n')
         if (warning && warning !== lastError)
           ctx.logger.warn(`${PLUGIN_ID}: ${warning}`)
@@ -188,7 +192,7 @@ export async function apply(ctx: HostContext): Promise<void> {
     const entry = await readStylesCache()
     if (!disposed && entry && !css) {
       css = entry.css
-      etag = `"${entry.signature}"`
+      etag = etagOf(entry.css)
     }
   }
   catch (error) {

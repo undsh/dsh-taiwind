@@ -1,10 +1,34 @@
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
-import { compilePlugins } from '../src/compiler'
+import process from 'node:process'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { writeStylesCache } from '../src/cache'
+import { compilePlugins as compile } from '../src/compiler'
+
+const build = vi.hoisted(() => vi.fn())
+
+// 数一数真正跑了几次 Tailwind：缓存命中的判据就是「这次没跑」。
+vi.mock('tailwindcss', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('tailwindcss')>()
+  return { ...actual, compile: build.mockImplementation(actual.compile) }
+})
+
+/** 现有断言只关心产物文本；摘要与条目由下面的缓存用例单独覆盖。 */
+async function compilePlugins(entries: { id: string, path: string }[], onWarning?: (message: string) => void): Promise<string> {
+  return (await compile(entries, onWarning)).css
+}
 
 const temporary: string[] = []
+let dshHome = ''
+const originalHome = process.env.DSH_HOME
+
+beforeEach(async () => {
+  build.mockClear()
+  // 每个用例用独立的 `$DSH_HOME`，避免磁盘缓存互相污染。
+  dshHome = await mkdtemp(join(tmpdir(), 'dsh-taiwind-home-'))
+  process.env.DSH_HOME = dshHome
+})
 
 async function plugin(id: string, content: string, config?: string, filename = 'tailwind.config.mjs', taiwind?: string) {
   const root = await mkdtemp(join(tmpdir(), 'dsh-taiwind-'))
@@ -21,6 +45,11 @@ async function plugin(id: string, content: string, config?: string, filename = '
 
 afterEach(async () => {
   await Promise.all(temporary.splice(0).map(root => rm(root, { recursive: true, force: true })))
+  await rm(dshHome, { recursive: true, force: true })
+  if (originalHome === undefined)
+    delete process.env.DSH_HOME
+  else
+    process.env.DSH_HOME = originalHome
 })
 
 describe('compilePlugins', () => {
@@ -280,5 +309,63 @@ describe('compilePlugins', () => {
     await writeFile(join(first.root, 'taiwind.config.js'), 'export default {}')
     await expect(compilePlugins([first])).rejects.toThrow(/first.*multiple Tailwind configs/)
     await expect(compilePlugins([{ id: 'wrong', path: first.path }])).rejects.toThrow(/wrong.*owning package/)
+  })
+})
+
+describe('stylesheet cache', () => {
+  it('reuses the persisted result in a fresh process instead of compiling again', async () => {
+    const first = await plugin('first', '"w-xl"')
+    const cold = await compile([first])
+    expect(build).toHaveBeenCalledOnce()
+    await writeStylesCache(cold)
+
+    vi.resetModules()
+    const fresh = await import('../src/compiler')
+    const warm = await fresh.compilePlugins([first])
+    expect(warm.css).toBe(cold.css)
+    expect(warm.digest).toBe(cold.digest)
+    // 新进程只查盘，不再跑一遍 Tailwind。
+    expect(build).toHaveBeenCalledOnce()
+  })
+
+  it('keys the digest on bundle contents, so touching a file still hits', async () => {
+    const first = await plugin('first', '"w-xl"')
+    const cold = await compile([first])
+    await writeStylesCache(cold)
+    const later = new Date(Date.now() + 60_000)
+    await utimes(first.path, later, later)
+
+    vi.resetModules()
+    const fresh = await import('../src/compiler')
+    expect((await fresh.compilePlugins([first])).digest).toBe(cold.digest)
+    expect(build).toHaveBeenCalledOnce()
+  })
+
+  it('reuses a superset graph result when this process only sees part of the graph', async () => {
+    const first = await plugin('first', '"w-xl"')
+    const second = await plugin('second', '"w-full"')
+    const wide = await compile([first, second])
+    await writeStylesCache(wide)
+
+    vi.resetModules()
+    const fresh = await import('../src/compiler')
+    const narrow = await fresh.compilePlugins([first])
+    expect(narrow.css).toBe(wide.css)
+    expect(narrow.digest).not.toBe(wide.digest)
+    expect(build).toHaveBeenCalledOnce()
+  })
+
+  it('does not reuse a superset when a shared entry changed', async () => {
+    const first = await plugin('first', '"w-xl"')
+    const second = await plugin('second', '"w-full"')
+    await writeStylesCache(await compile([first, second]))
+    await writeFile(first.path, '"w-lg"')
+
+    vi.resetModules()
+    const fresh = await import('../src/compiler')
+    const changed = await fresh.compilePlugins([first])
+    expect(changed.css).toContain('.w-lg')
+    expect(changed.css).not.toContain('.w-xl')
+    expect(build).toHaveBeenCalledTimes(2)
   })
 })
