@@ -396,10 +396,14 @@ async function compilePlugins(entries, onWarning) {
 //#endregion
 //#region src/index.ts
 const name = PLUGIN_ID;
+/**
+* `connection.authentication` 是 0.2.3 起唯一的凭据校验入口：宿主 WebServer 在
+* 派发前用它准入本插件的样式表路由。服务缺席时插件不激活，而不是放行请求。
+*/
 const inject = [
 	"clientModules",
 	"webServer",
-	"connection"
+	"connection.authentication"
 ];
 /**
 * 首屏覆盖层，一比一复刻官方 Web boot 覆盖层（`_boot_u7vgf_3` 那套）：
@@ -506,13 +510,8 @@ async function apply(ctx) {
 	ctx.effect(() => ctx.webServer.register({
 		kind: "exact",
 		path: `/${STYLESHEET_PATH}`,
+		auth: "required",
 		handler: async (req, res) => {
-			const rejection = ctx.connection.requestRejection(req);
-			if (rejection) {
-				res.writeHead(rejection);
-				res.end();
-				return;
-			}
 			if (req.method !== "GET" && req.method !== "HEAD") {
 				res.writeHead(405, { Allow: "GET, HEAD" });
 				res.end();
