@@ -6,12 +6,12 @@
   "description": "One shared Tailwind stylesheet for DSH plugins with per-plugin configuration",
   "author": "Hairy <wwu710632@gmail.com>",
   "license": "MIT",
-  "homepage": "https://github.com/hairyf/dsh-taiwind#readme",
+  "homepage": "https://github.com/undsh/dsh-taiwind#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/hairyf/dsh-taiwind.git"
+    "url": "git+https://github.com/undsh/dsh-taiwind.git"
   },
-  "bugs": "https://github.com/hairyf/dsh-taiwind/issues",
+  "bugs": "https://github.com/undsh/dsh-taiwind/issues",
   "keywords": ["dsh", "plugin", "tailwindcss"],
   "sideEffects": false,
   "exports": {
