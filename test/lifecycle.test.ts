@@ -98,7 +98,6 @@ it('serves one authenticated stylesheet, updates its ETag, and keeps serving cac
     onWarning?.('Tailwind CSS conflict at --color-brand: first and second; merging in plugin order')
     return styles('.w-full { width: 100%; }')
   })
-  const rejection = vi.fn((): number | undefined => undefined)
   const ctx = {
     effect(callback: () => () => void) { disposers.push(callback()) },
     on(_event: string, callback: unknown) { inject = callback },
@@ -112,7 +111,6 @@ it('serves one authenticated stylesheet, updates its ETag, and keeps serving cac
       },
       onRebuilt: () => () => {},
     },
-    connection: { requestRejection: rejection },
     webServer: {
       register(value: unknown) {
         route = value
@@ -121,6 +119,8 @@ it('serves one authenticated stylesheet, updates its ETag, and keeps serving cac
     },
   } as unknown as HostContext
   await apply(ctx)
+  // 准入由宿主的 `webserver/authorize` 链完成，路由只声明策略，不再自己校验凭据。
+  expect(route.auth).toBe('required')
   expect(compile).toHaveBeenCalledWith([{ id: 'first', path: '/plugins/first/dist/client.js' }], expect.any(Function))
 
   const request = async (method = 'GET', tag?: string) => {
@@ -145,8 +145,6 @@ it('serves one authenticated stylesheet, updates its ETag, and keeps serving cac
   expect((await request('GET', first.headers.ETag)).status).toBe(304)
   expect((await request('HEAD')).body).toBeUndefined()
   expect((await request('POST')).status).toBe(405)
-  rejection.mockReturnValueOnce(403)
-  expect((await request()).status).toBe(403)
 
   const rows: { html: string }[] = []
   inject(rows)
@@ -215,7 +213,6 @@ it('shows a non-blocking CSS veil when the first compilation fails with no cache
       },
       onRebuilt: () => () => {},
     },
-    connection: { requestRejection: (): undefined => undefined },
     webServer: {
       register(value: unknown) {
         route = value
@@ -276,7 +273,6 @@ it('holds a stylesheet request during the first compile instead of failing it', 
       onGraphChanged: () => () => {},
       onRebuilt: () => () => {},
     },
-    connection: { requestRejection: (): undefined => undefined },
     webServer: {
       register(value: unknown) {
         route = value
@@ -318,7 +314,6 @@ it('recompiles as soon as a client bundle is rebuilt', async () => {
         return () => {}
       },
     },
-    connection: { requestRejection: (): undefined => undefined },
     webServer: {
       register(value: unknown) {
         route = value
@@ -367,7 +362,6 @@ it('recompiles on plugin install and uninstall, without any polling', async () =
         return () => {}
       },
     },
-    connection: { requestRejection: (): undefined => undefined },
     webServer: {
       register(value: unknown) {
         route = value
@@ -497,7 +491,6 @@ it('serves the on-disk cache on a cold start even when compilation fails', async
       onGraphChanged: () => () => {},
       onRebuilt: () => () => {},
     },
-    connection: { requestRejection: (): undefined => undefined },
     webServer: {
       register(value: unknown) {
         route = value

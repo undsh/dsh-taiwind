@@ -13,7 +13,7 @@
 
 🎨 **dsh-taiwind** 仅适用于插件作者，为 DeepSeek Harness 插件提供一份共享的 Tailwind CSS：工具类在宿主侧统一收集、编译、去重，不必每个插件各带一份重复样式。
 
-> 基于 Tailwind CSS **4.3.3**，要求 DSH ≥ `0.2.1-alpha.1`、Node.js ≥ `22.18.0`。
+> 基于 Tailwind CSS **4.3.3**，要求 DSH ≥ `0.2.3-alpha.3`、Node.js ≥ `22.18.0`。
 
 ## Why？
 
@@ -165,7 +165,7 @@ pnpm run build
 [ci-href]: https://github.com/undsh/dsh-taiwind/actions/workflows/ci.yml
 [tailwind-src]: https://img.shields.io/badge/Tailwind_CSS-4.3.3-1fa669?style=flat&colorA=080f12
 [tailwind-href]: https://tailwindcss.com/docs
-[dsh-src]: https://img.shields.io/badge/DSH-%3E%3D0.2.1--alpha.1-1fa669?style=flat&colorA=080f12
+[dsh-src]: https://img.shields.io/badge/DSH-%3E%3D0.2.3--alpha.3-1fa669?style=flat&colorA=080f12
 [dsh-href]: https://github.com/undsh/dsh-taiwind/blob/main/package.json
 [node-src]: https://img.shields.io/badge/Node.js-%3E%3D22.18.0-1fa669?style=flat&colorA=080f12
 [node-href]: https://nodejs.org/
