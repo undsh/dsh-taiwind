@@ -14,6 +14,14 @@ import { apply } from '../src/index'
 
 vi.mock('../src/compiler', () => ({ compilePlugins: vi.fn() }))
 
+// 落盘次数要能被观察到：摘要没变就不该再写两份 ~83 KB 的文件。
+const writeCache = vi.hoisted(() => vi.fn())
+vi.mock('../src/cache', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/cache')>()
+  writeCache.mockImplementation(actual.writeStylesCache)
+  return { ...actual, writeStylesCache: writeCache }
+})
+
 const compile = vi.mocked(compilePlugins)
 /** `compilePlugins` 现在返回产物加输入摘要；用例只关心 CSS，摘要按内容派生即可。 */
 const styles = (css: string, entries: Record<string, string> = {}) => ({ css, digest: createHash('sha256').update(css).digest('hex'), entries })
@@ -23,6 +31,7 @@ const originalHome = process.env.DSH_HOME
 
 beforeEach(async () => {
   vi.useFakeTimers()
+  writeCache.mockClear()
   compile.mockReset().mockResolvedValue(styles('.w-full { width: 100%; }'))
   // 每个用例用独立的 `$DSH_HOME`，避免磁盘缓存互相污染。
   dshHome = await mkdtemp(join(tmpdir(), 'dsh-taiwind-home-'))
@@ -151,6 +160,8 @@ it('serves one authenticated stylesheet, updates its ETag, and keeps serving cac
   expect(rows).toHaveLength(1)
   expect(rows[0].html).toContain('<style data-plugin="dsh-taiwind"')
   expect(rows[0].html).toContain('.w-full')
+  // 首屏内联同时带上 ETag：客户端第一次刷新可以直接 304。
+  expect(rows[0].html).toContain(`data-etag='${first.headers.ETag}'`)
   expect(warn).toHaveBeenCalledWith('dsh-taiwind: Tailwind CSS conflict at --color-brand: first and second; merging in plugin order')
 
   // 编译结果落盘到 `$DSH_HOME/taiwind/styles.css`，签名写在首行注释里。
@@ -440,6 +451,65 @@ it('recompiles on plugin install and uninstall, without any polling', async () =
   expect(vi.getTimerCount()).toBe(0)
 })
 
+it('coalesces the rebuilt + graph event pair into one compile', async () => {
+  let graphChanged = (): void => {}
+  let rebuilt = (): void => {}
+  const ctx = {
+    effect(callback: () => () => void) { disposers.push(callback()) },
+    on() {},
+    logger: { warn: vi.fn() },
+    clientModules: {
+      graph: () => ({ entries: [{ id: 'first' }] }),
+      clientPath: () => '/plugins/first/dist/client.js',
+      onGraphChanged(callback: () => void) {
+        graphChanged = callback
+        return () => {}
+      },
+      onRebuilt(callback: () => void) {
+        rebuilt = callback
+        return () => {}
+      },
+    },
+    webServer: { register: () => () => {} },
+  } as unknown as HostContext
+  await apply(ctx)
+  expect(compile).toHaveBeenCalledOnce()
+
+  // 宿主 rebuilt() 同步先报产物重建、再报图变化：同一批事件只跑一遍。
+  rebuilt()
+  graphChanged()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(compile).toHaveBeenCalledTimes(2)
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('skips rewriting the cache when the digest did not change', async () => {
+  let graphChanged = (): void => {}
+  const ctx = {
+    effect(callback: () => () => void) { disposers.push(callback()) },
+    on() {},
+    logger: { warn: vi.fn() },
+    clientModules: {
+      graph: () => ({ entries: [{ id: 'first' }] }),
+      clientPath: () => '/plugins/first/dist/client.js',
+      onGraphChanged(callback: () => void) {
+        graphChanged = callback
+        return () => {}
+      },
+      onRebuilt: () => () => {},
+    },
+    webServer: { register: () => () => {} },
+  } as unknown as HostContext
+  await apply(ctx)
+  await vi.waitFor(() => expect(writeCache).toHaveBeenCalledOnce())
+
+  // 同一次产物变化重复触发、内容没变：摘要相同，不再重写 styles.css / variants。
+  graphChanged()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(compile).toHaveBeenCalledTimes(2)
+  expect(writeCache).toHaveBeenCalledOnce()
+})
+
 it('discards stale compilation when the graph changes during activation', async () => {
   let resolve!: (value: CompiledStyles) => void
   compile.mockReturnValueOnce(new Promise((done) => {
@@ -562,6 +632,32 @@ it('hands a cold-start veil over to a real style on the first successful fetch',
   expect(style.textContent).toContain('.w-full')
   expect(link.remove).toHaveBeenCalledOnce()
   expect(fetcher.mock.calls[1][1].headers).toEqual({})
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('starts with the inline ETag so the first refresh can reuse the served stylesheet', async () => {
+  const style = { dataset: { etag: '"inline"' }, textContent: '.inline {}', remove: vi.fn() }
+  const append = vi.fn()
+  vi.stubGlobal('document', {
+    baseURI: 'https://example.test/',
+    head: {
+      querySelector: (selector: string) => selector.startsWith('style') ? style : null,
+      append,
+    },
+    getElementById: () => null,
+    createElement: vi.fn(),
+  })
+  const sync = graphSync()
+  const fetcher = vi.fn().mockResolvedValueOnce(new Response(null, { status: 304 }))
+  vi.stubGlobal('fetch', fetcher)
+  disposers.push(mountStyles(sync.ctx))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(append).not.toHaveBeenCalled()
+  // 首屏已经内联过样式，客户端直接拿内联的 ETag 做条件请求。
+  expect(fetcher).toHaveBeenCalledOnce()
+  expect(fetcher.mock.calls[0][1].headers).toEqual({ 'If-None-Match': '"inline"' })
+  expect(style.textContent).toBe('.inline {}')
+  expect(style.remove).not.toHaveBeenCalled()
   expect(vi.getTimerCount()).toBe(0)
 })
 

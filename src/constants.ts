@@ -24,6 +24,12 @@ export const CACHE_VARIANTS_DIRECTORY = 'variants'
 export const CACHE_VARIANTS_KEPT = 8
 
 /**
+ * 逐文件扫描缓存：每个客户端产物的 stat、内容摘要与候选类名。冷启动时先按 stat
+ * 校验这份清单，全部对上就不必再读、再哈希、再扫一遍产物目录。
+ */
+export const CACHE_FILES_FILE = 'files.json'
+
+/**
  * 首屏覆盖层的最长等待。覆盖层只用 CSS 动画淡出，不需要脚本：
  * 编译还没就绪时，界面在被遮住的状态下先画出来，到点自动揭晓。
  */

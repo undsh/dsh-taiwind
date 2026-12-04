@@ -1,6 +1,7 @@
 import { createRequire } from "node:module";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, readdir, realpath, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { Buffer } from "node:buffer";
+import { mkdir, open, readFile, readdir, realpath, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import process from "node:process";
@@ -28,6 +29,11 @@ const CACHE_STYLESHEET_FILE = "styles.css";
 */
 const CACHE_VARIANTS_DIRECTORY = "variants";
 /**
+* 逐文件扫描缓存：每个客户端产物的 stat、内容摘要与候选类名。冷启动时先按 stat
+* 校验这份清单，全部对上就不必再读、再哈希、再扫一遍产物目录。
+*/
+const CACHE_FILES_FILE = "files.json";
+/**
 * 首屏覆盖层的最长等待。覆盖层只用 CSS 动画淡出，不需要脚本：
 * 编译还没就绪时，界面在被遮住的状态下先画出来，到点自动揭晓。
 */
@@ -35,6 +41,25 @@ const BOOT_REVEAL_DELAY_MS = 4e3;
 //#endregion
 //#region src/cache.ts
 const headerPattern = /^\/\* dsh-taiwind stylesheet digest: ([0-9a-f]{64}) \*\/\n(?:\/\* dsh-taiwind stylesheet entries: (\{[^\n]*\}) \*\/\n)?/;
+/** 只读产物头部即可做超集匹配；正文留到真正选中后再读。 */
+const headerBytes = 16 * 1024;
+const filesVersion = 1;
+/** 文件清单的内容/stat 没变就不重写这份可能很大的 JSON。 */
+let filesSignature = "";
+function signatureOf(files) {
+	return files.map((file) => [
+		file.path,
+		file.size,
+		file.mtimeMs,
+		file.ctimeMs,
+		file.contentHash
+	].join("\0")).sort().join("\n");
+}
+function isBundleFile(value) {
+	if (value === null || typeof value !== "object") return false;
+	const file = value;
+	return typeof file.path === "string" && typeof file.size === "number" && Number.isFinite(file.size) && typeof file.mtimeMs === "number" && Number.isFinite(file.mtimeMs) && typeof file.ctimeMs === "number" && Number.isFinite(file.ctimeMs) && typeof file.contentHash === "string" && /^[0-9a-f]{64}$/.test(file.contentHash) && Array.isArray(file.candidates) && file.candidates.every((item) => typeof item === "string");
+}
 /**
 * 编译产物落盘目录，默认 `~/.dsh/taiwind`。`$DSH_HOME` 的优先级与官方
 * `dsh-home-paths` 一致（显式配置 > `$DSH_HOME` > `~/.dsh`）。
@@ -50,6 +75,10 @@ function stylesCachePath() {
 /** 按输入摘要寻址的历史产物目录：同一份代码的多种插件图形态各存一份。 */
 function stylesVariantsDirectory() {
 	return join(stylesCacheDirectory(), CACHE_VARIANTS_DIRECTORY);
+}
+/** 逐文件扫描缓存：`~/.dsh/taiwind/files.json`，供下次启动免读盘。 */
+function bundleFilesPath() {
+	return join(stylesCacheDirectory(), CACHE_FILES_FILE);
 }
 function serialize(entry) {
 	return `/* dsh-taiwind stylesheet digest: ${entry.digest} */\n/* dsh-taiwind stylesheet entries: ${JSON.stringify(entry.entries)} */\n${entry.css}`;
@@ -77,34 +106,94 @@ async function readStylesCache() {
 	return readEntry(stylesCachePath());
 }
 /**
-* 按输入摘要找可复用的产物：先精确命中，再退到「条目集合是本次超集」的历史产物
+* 读取逐文件扫描缓存。清单只是加速手段：损坏、版本不符或路径对不上都按未命中处理，
+* 回退到「重新读盘 + 重新扫描」。
+*/
+async function readBundleFileCache() {
+	try {
+		const parsed = JSON.parse(await readFile(bundleFilesPath(), "utf8"));
+		if (parsed.version !== filesVersion || !Array.isArray(parsed.files)) return [];
+		const files = [];
+		for (const value of parsed.files) {
+			if (!isBundleFile(value)) return [];
+			files.push(value);
+		}
+		filesSignature = signatureOf(files);
+		return files;
+	} catch {
+		return [];
+	}
+}
+/** 落盘逐文件扫描缓存：与样式产物一起写，stat/内容没变时跳过。 */
+async function writeBundleFileCache(files) {
+	const signature = signatureOf(files);
+	if (signature === filesSignature) return;
+	const path = bundleFilesPath();
+	await mkdir(dirname(path), { recursive: true });
+	const temporary = `${path}.${process.pid}.tmp`;
+	await writeFile(temporary, JSON.stringify({
+		version: filesVersion,
+		files
+	}));
+	await rename(temporary, path);
+	filesSignature = signature;
+}
+/** 只读前 16 KB 解析头部；条目行意外超长或文件损坏时返回 undefined，由调用方回退整份读取。 */
+async function readEntryHeader(path) {
+	try {
+		const handle = await open(path, "r");
+		try {
+			const buffer = Buffer.allocUnsafe(headerBytes);
+			const { bytesRead } = await handle.read(buffer, 0, headerBytes, 0);
+			const match = headerPattern.exec(buffer.subarray(0, bytesRead).toString("utf8"));
+			if (!match) return void 0;
+			return {
+				digest: match[1],
+				entries: match[2] ? JSON.parse(match[2]) : {}
+			};
+		} finally {
+			await handle.close().catch(() => void 0);
+		}
+	} catch {
+		return;
+	}
+}
+/**
+* 按输入摘要找可复用的产物：先按文件名精确命中，再退到「条目集合是本次超集」的历史产物
 * —— 懒加载插件晚到会让本次启动只看到半张图，那份产物扫过的类名必然覆盖本次所需。
 * 超集复用要求每个当前条目的产物摘要一致：条目没变但产物变了不能复用。
 */
 async function readStylesVariant(digest, entries) {
-	const latest = await readStylesCache();
-	if (latest?.digest === digest) return latest.css;
 	const directory = stylesVariantsDirectory();
+	const exact = await readEntry(join(directory, `${digest}.css`));
+	if (exact?.digest === digest) return exact.css;
 	let names;
 	try {
-		names = (await readdir(directory)).filter((name) => name.endsWith(".css"));
+		names = (await readdir(directory)).filter((name) => name.endsWith(".css") && name !== `${digest}.css`);
 	} catch {
 		return;
 	}
 	const candidates = [];
 	for (const name of names) {
-		const candidate = await readEntry(join(directory, name));
-		if (candidate) candidates.push(candidate);
+		const header = await readEntryHeader(join(directory, name));
+		if (header) candidates.push({
+			...header,
+			name,
+			count: Object.keys(header.entries).length
+		});
 	}
-	const chosen = candidates.find((candidate) => candidate.digest === digest) ?? candidates.sort((a, b) => Object.keys(a.entries).length - Object.keys(b.entries).length).find((candidate) => Object.entries(entries).every(([id, hash]) => candidate.entries[id] === hash));
+	const chosen = candidates.sort((a, b) => a.count - b.count).find((candidate) => Object.entries(entries).every(([id, hash]) => candidate.entries[id] === hash));
 	if (!chosen) return void 0;
-	await utimes(join(directory, `${chosen.digest}.css`), /* @__PURE__ */ new Date(), /* @__PURE__ */ new Date()).catch(() => void 0);
-	return chosen.css;
+	const entry = await readEntry(join(directory, chosen.name));
+	if (!entry) return void 0;
+	await utimes(join(directory, chosen.name), /* @__PURE__ */ new Date(), /* @__PURE__ */ new Date()).catch(() => void 0);
+	return entry.css;
 }
 /** 写入编译产物：先写同目录临时文件再原子替换，读到的永远是完整文件。 */
-async function writeStylesCache(entry) {
+async function writeStylesCache(entry, files) {
 	await write(stylesCachePath(), entry);
 	await write(join(stylesVariantsDirectory(), `${entry.digest}.css`), entry);
+	if (files) await writeBundleFileCache(files);
 	await pruneStylesVariants();
 }
 async function write(path, entry) {
@@ -143,11 +232,86 @@ function remember(digest, css) {
 	const oldest = memoryCache.keys().next();
 	if (memoryCache.size > memoryCacheLimit && !oldest.done) memoryCache.delete(oldest.value);
 }
+/**
+* 逐文件产物缓存：按 (size, mtimeMs, ctimeMs) 判定文件是否还是同一份内容，命中时
+* 不再读盘、重算哈希或重扫类名。只保留摘要与候选类名，不驻留几十 MB 正文。
+* 宿主 `rebuilt()` 也用同一组 stat 判定产物是否变化，语义一致；`cp -p` 这类
+* 保时间戳的写入理论上会漏判，属于已知取舍。
+*/
+const scannedFiles = /* @__PURE__ */ new Map();
+let scannedFilesLoaded;
+/** 保时间戳的写入（`cp -p`、从备份恢复）可能骗过 stat：需要强制重读时设这个开关。 */
+const forceRescan = process.env.DSH_TAIWIND_FORCE_RESCAN === "1";
+async function loadScannedFiles() {
+	if (forceRescan) return;
+	scannedFilesLoaded ??= readBundleFileCache().then((files) => {
+		for (const file of files) if (!scannedFiles.has(file.path)) scannedFiles.set(file.path, file);
+	});
+	return scannedFilesLoaded;
+}
+async function readBundle(file) {
+	const info = await stat(file);
+	const cached = forceRescan ? void 0 : scannedFiles.get(file);
+	if (cached && cached.size === info.size && cached.mtimeMs === info.mtimeMs && cached.ctimeMs === info.ctimeMs) return cached;
+	const content = await readFile(file, "utf8");
+	const record = {
+		path: file,
+		size: info.size,
+		mtimeMs: info.mtimeMs,
+		ctimeMs: info.ctimeMs,
+		contentHash: createHash("sha256").update(content).digest("hex"),
+		candidates: new Scanner({}).scanFiles([{
+			content,
+			extension: extname(file).slice(1)
+		}])
+	};
+	scannedFiles.set(file, record);
+	return record;
+}
+let reusable;
+let themeSource;
+let utilitiesSource;
+function sameCandidates(left, right) {
+	if (left.size !== right.size) return false;
+	for (const candidate of left) if (!right.has(candidate)) return false;
+	return true;
+}
+function isSupersetOf(candidates, subset) {
+	for (const candidate of subset) if (!candidates.has(candidate)) return false;
+	return true;
+}
+/**
+* 进程内缓存 package.json：事件路径每轮都要找包根、读样式入口，但清单内容
+* 平时不变。stat 变了才重读，package.json 的增删改仍然即时生效。
+*/
+const manifests = /* @__PURE__ */ new Map();
+async function readManifest(directory) {
+	const path = join(directory, "package.json");
+	try {
+		const info = await stat(path);
+		const cached = manifests.get(path);
+		if (cached && cached.size === info.size && cached.mtimeMs === info.mtimeMs && cached.ctimeMs === info.ctimeMs) return cached.manifest;
+		const manifest = JSON.parse(await readFile(path, "utf8"));
+		manifests.set(path, {
+			size: info.size,
+			mtimeMs: info.mtimeMs,
+			ctimeMs: info.ctimeMs,
+			manifest
+		});
+		return manifest;
+	} catch (error) {
+		if (error.code === "ENOENT") {
+			manifests.delete(path);
+			return;
+		}
+		throw error;
+	}
+}
 async function nativeModule(configPath, root) {
 	const extension = extname(configPath);
 	if (extension === ".mjs") return true;
 	if (extension === ".cjs") return false;
-	return JSON.parse(await readFile(join(root, "package.json"), "utf8")).type === "module";
+	return (await readManifest(root))?.type === "module";
 }
 async function loadModule(configPath, rawConfig, root) {
 	if (await nativeModule(configPath, root)) {
@@ -249,28 +413,24 @@ function checkAliases(extend, owner, aliases) {
 }
 async function packageRoot(path, id) {
 	for (let directory = dirname(path);;) {
-		try {
-			if (JSON.parse(await readFile(join(directory, "package.json"), "utf8")).name === id) return directory;
-		} catch (error) {
-			if (error.code !== "ENOENT") throw error;
-		}
+		if ((await readManifest(directory))?.name === id) return directory;
 		const parent = dirname(directory);
 		if (parent === directory) throw new Error(`${id}: cannot find an owning package.json for ${path}`);
 		directory = parent;
 	}
 }
 async function bundles(directory) {
-	const files = [];
-	for (const item of (await readdir(directory, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
-		if (item.name === "node_modules" || item.name === "archive" || item.isSymbolicLink()) continue;
+	return (await Promise.all((await readdir(directory, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name)).map(async (item) => {
+		if (item.name === "node_modules" || item.name === "archive" || item.isSymbolicLink()) return [];
 		const path = join(directory, item.name);
-		if (item.isDirectory()) files.push(...await bundles(path));
-		else if (item.isFile() && bundlePattern.test(item.name)) files.push(path);
-	}
-	return files;
+		if (item.isDirectory()) return bundles(path);
+		return item.isFile() && bundlePattern.test(item.name) ? [path] : [];
+	}))).flat();
 }
 async function cssEntry(root, owner) {
-	const entry = JSON.parse(await readFile(join(root, "package.json"), "utf8")).dsh?.taiwind;
+	const manifest = await readManifest(root);
+	if (!manifest) throw new Error(`${owner}: cannot find an owning package.json for ${root}`);
+	const entry = manifest.dsh?.taiwind;
 	if (entry === void 0) {
 		if (await stat(join(root, "main.css")).then((info) => info.isFile(), () => false)) throw new Error(`${owner}: main.css is not discovered automatically anymore; declare "dsh": { "taiwind": "main.css" } in package.json`);
 		return;
@@ -281,13 +441,15 @@ async function cssEntry(root, owner) {
 	return path;
 }
 async function compilePlugins(entries, onWarning) {
+	await loadScannedFiles();
 	const hash = createHash("sha256");
-	const bundleFiles = [];
+	const candidates = /* @__PURE__ */ new Set();
+	const digested = /* @__PURE__ */ new Set();
+	const currentFiles = /* @__PURE__ */ new Map();
 	const extend = Object.create(null);
 	const merged = { theme: { extend } };
 	const owners = /* @__PURE__ */ new Map();
 	const aliases = /* @__PURE__ */ new Map();
-	const scanned = /* @__PURE__ */ new Map();
 	const entryDigests = {};
 	const stylesheets = /* @__PURE__ */ new Map();
 	const cssImports = [];
@@ -398,22 +560,18 @@ async function compilePlugins(entries, onWarning) {
 		const root = await packageRoot(path, entry.id);
 		hash.update(JSON.stringify([entry.id, path]));
 		const owned = createHash("sha256").update(JSON.stringify([entry.id, path]));
-		for (const file of await bundles(dirname(path))) {
-			let item = scanned.get(file);
-			if (!item) {
-				const content = await readFile(file, "utf8");
-				item = {
-					content,
-					contentHash: createHash("sha256").update(content).digest("hex")
-				};
-				scanned.set(file, item);
-				hash.update(JSON.stringify([file, item.contentHash]));
-				bundleFiles.push({
-					file,
-					content
-				});
+		const files = await bundles(dirname(path));
+		const records = await Promise.all(files.map((file) => readBundle(file)));
+		for (let index = 0; index < files.length; index++) {
+			const file = files[index];
+			const record = records[index];
+			currentFiles.set(file, record);
+			if (!digested.has(file)) {
+				digested.add(file);
+				hash.update(JSON.stringify([file, record.contentHash]));
 			}
-			owned.update(JSON.stringify([file, item.contentHash]));
+			owned.update(JSON.stringify([file, record.contentHash]));
+			for (const candidate of record.candidates) candidates.add(candidate);
 		}
 		entryDigests[entry.id] = owned.digest("hex");
 		const stylesheet = await cssEntry(root, entry.id);
@@ -429,8 +587,8 @@ async function compilePlugins(entries, onWarning) {
 		await loadConfig(join(root, configs[0].name), entry.id, root);
 	}
 	if (!Object.hasOwn(merged, "darkMode")) merged.darkMode = "class";
-	const theme = await readFile(new URL(import.meta.resolve("tailwindcss/theme.css")), "utf8");
-	const utilities = await readFile(new URL(import.meta.resolve("tailwindcss/utilities.css")), "utf8");
+	const theme = await (themeSource ??= readFile(new URL(import.meta.resolve("tailwindcss/theme.css")), "utf8"));
+	const utilities = await (utilitiesSource ??= readFile(new URL(import.meta.resolve("tailwindcss/utilities.css")), "utf8"));
 	hash.update(JSON.stringify([theme, utilities]));
 	const digest = hash.digest("hex");
 	for (const warning of warnings) onWarning?.(warning);
@@ -438,7 +596,8 @@ async function compilePlugins(entries, onWarning) {
 	if (remembered) return {
 		css: remembered,
 		digest,
-		entries: entryDigests
+		entries: entryDigests,
+		files: [...currentFiles.values()]
 	};
 	const stored = await readStylesVariant(digest, entryDigests);
 	if (stored) {
@@ -446,41 +605,63 @@ async function compilePlugins(entries, onWarning) {
 		return {
 			css: stored,
 			digest,
-			entries: entryDigests
+			entries: entryDigests,
+			files: [...currentFiles.values()]
 		};
 	}
-	const sources = bundleFiles.map(({ file, content }) => ({
-		content,
-		extension: extname(file).slice(1)
-	}));
-	const candidates = new Scanner({}).scanFiles(sources);
-	const compiler = await compile(`@layer theme, base, components, utilities;\n@layer theme {\n${theme}\n}\n${cssImports.map((path) => `@import ${JSON.stringify(path.replaceAll("\\", "/"))};`).join("\n")}\n@layer utilities {\n${utilities}\n}\n@config "dsh-taiwind:merged";`, {
-		loadModule: async (id) => {
-			if (id !== "dsh-taiwind:merged") throw new Error(`Unexpected Tailwind module: ${id}`);
-			return {
-				path: id,
-				base: "",
-				module: merged
-			};
-		},
-		loadStylesheet: async (id) => {
-			const path = resolve(id);
-			const content = stylesheets.get(path);
-			if (content === void 0) throw new Error(`Unexpected Tailwind stylesheet: ${id}`);
-			return {
-				path,
-				base: dirname(path),
-				content
-			};
-		}
-	});
-	if (compiler.sources.length || compiler.root !== null && compiler.root !== "none") throw new Error("Tailwind source(...) directory scanning is not supported; file candidates come from client bundles");
-	const css = compiler.build(candidates);
+	const styleKey = createHash("sha256").update(JSON.stringify([
+		canonical(merged),
+		theme,
+		utilities,
+		[...stylesheets.entries()].sort(([left], [right]) => left.localeCompare(right)),
+		cssImports
+	])).digest("hex");
+	const buildFresh = async () => {
+		const imports = cssImports.map((path) => `@import ${JSON.stringify(path.replaceAll("\\", "/"))};`).join("\n");
+		const compiler = await compile(`@layer theme, base, components, utilities;\n@layer theme {\n${theme}\n}\n${imports}\n@layer utilities {\n${utilities}\n}\n@config "dsh-taiwind:merged";`, {
+			loadModule: async (id) => {
+				if (id !== "dsh-taiwind:merged") throw new Error(`Unexpected Tailwind module: ${id}`);
+				return {
+					path: id,
+					base: "",
+					module: merged
+				};
+			},
+			loadStylesheet: async (id) => {
+				const path = resolve(id);
+				const content = stylesheets.get(path);
+				if (content === void 0) throw new Error(`Unexpected Tailwind stylesheet: ${id}`);
+				return {
+					path,
+					base: dirname(path),
+					content
+				};
+			}
+		});
+		if (compiler.sources.length || compiler.root !== null && compiler.root !== "none") throw new Error("Tailwind source(...) directory scanning is not supported; file candidates come from client bundles");
+		const css = compiler.build([...candidates]);
+		reusable = {
+			styleKey,
+			candidates,
+			css,
+			compiler
+		};
+		return css;
+	};
+	let css;
+	if (reusable?.styleKey === styleKey) if (sameCandidates(reusable.candidates, candidates)) css = reusable.css;
+	else if (isSupersetOf(candidates, reusable.candidates)) {
+		css = reusable.compiler.build([...candidates]);
+		reusable.candidates = candidates;
+		reusable.css = css;
+	} else css = await buildFresh();
+	else css = await buildFresh();
 	remember(digest, css);
 	return {
 		css,
 		digest,
-		entries: entryDigests
+		entries: entryDigests,
+		files: [...currentFiles.values()]
 	};
 }
 //#endregion
@@ -529,22 +710,33 @@ function bootMarkup() {
 }
 async function apply(ctx) {
 	let css = "";
+	let inline = "";
 	let etag = "";
 	let disposed = false;
 	let generation = 0;
 	let pending;
 	let lastError = "";
 	let lastCacheError = "";
+	let lastPersistedDigest = "";
 	const etagOf = (value) => `"${createHash("sha256").update(value).digest("hex")}"`;
-	const persist = async (entry) => {
+	const adopt = (value) => {
+		css = value;
+		etag = etagOf(value);
+		inline = value.replace(/<\/style/gi, "<\\/style");
+	};
+	const persist = async (entry, files) => {
 		try {
-			await writeStylesCache(entry);
+			await writeStylesCache(entry, files);
+			return true;
 		} catch (error) {
-			if (disposed) return;
-			const message = error instanceof Error ? error.message : String(error);
-			if (message === lastCacheError) return;
-			lastCacheError = message;
-			ctx.logger.warn(`${PLUGIN_ID}: cannot cache stylesheet at ${stylesCachePath()}: ${message}`);
+			if (!disposed) {
+				const message = error instanceof Error ? error.message : String(error);
+				if (message !== lastCacheError) {
+					lastCacheError = message;
+					ctx.logger.warn(`${PLUGIN_ID}: cannot cache stylesheet at ${stylesCachePath()}: ${message}`);
+				}
+			}
+			return false;
 		}
 	};
 	const refresh = () => {
@@ -564,9 +756,13 @@ async function apply(ctx) {
 				const compiled = await compilePlugins(entries, (message) => warnings.push(message));
 				if (disposed) return;
 				if (generation !== current) continue;
-				css = compiled.css;
-				etag = etagOf(compiled.css);
-				persist(compiled);
+				adopt(compiled.css);
+				if (compiled.digest !== lastPersistedDigest) {
+					lastPersistedDigest = compiled.digest;
+					persist(compiled, compiled.files).then((saved) => {
+						if (!saved && lastPersistedDigest === compiled.digest) lastPersistedDigest = "";
+					});
+				}
 				const warning = warnings.join("\n");
 				if (warning && warning !== lastError) ctx.logger.warn(`${PLUGIN_ID}: ${warning}`);
 				lastError = warning;
@@ -588,10 +784,17 @@ async function apply(ctx) {
 			ctx.logger.warn(`${PLUGIN_ID}: ${message}; keeping previous stylesheet`);
 		}
 	};
+	let scheduled = false;
 	const invalidate = () => {
 		if (disposed) return;
 		generation++;
-		refresh().catch(fail);
+		if (pending || scheduled) return;
+		scheduled = true;
+		queueMicrotask(() => {
+			scheduled = false;
+			if (disposed) return;
+			refresh().catch(fail);
+		});
 	};
 	ctx.effect(() => ctx.clientModules.onGraphChanged(invalidate));
 	ctx.effect(() => ctx.clientModules.onRebuilt(invalidate));
@@ -629,7 +832,7 @@ async function apply(ctx) {
 			rows.push({
 				kind: "html",
 				placement: "head",
-				html: `<style data-plugin="${PLUGIN_ID}" data-plugin-css="utilities">${css.replace(/<\/style/gi, "<\\/style")}</style>`
+				html: `<style data-plugin="${PLUGIN_ID}" data-plugin-css="utilities" data-etag='${etag}'>${inline}</style>`
 			});
 			return;
 		}
@@ -648,8 +851,8 @@ async function apply(ctx) {
 	try {
 		const entry = await readStylesCache();
 		if (!disposed && entry && !css) {
-			css = entry.css;
-			etag = etagOf(entry.css);
+			adopt(entry.css);
+			lastPersistedDigest = entry.digest;
 		}
 	} catch (error) {
 		fail(error);
