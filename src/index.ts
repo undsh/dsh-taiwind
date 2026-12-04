@@ -1,4 +1,5 @@
 import type { StylesCacheEntry } from './cache'
+import type { CompiledStyles } from './compiler'
 import type { HostContext } from './types'
 import { createHash } from 'node:crypto'
 import { readStylesCache, stylesCachePath, writeStylesCache } from './cache'
@@ -49,29 +50,41 @@ function bootMarkup(): string {
 
 export async function apply(ctx: HostContext): Promise<void> {
   let css = ''
+  let inline = ''
   let etag = ''
   let disposed = false
   let generation = 0
   let pending: Promise<void> | undefined
   let lastError = ''
   let lastCacheError = ''
+  let lastPersistedDigest = ''
 
   // ETag 只跟产物内容有关：磁盘缓存和本轮编译拿到同一份 CSS 时必须是同一个值。
   const etagOf = (value: string): string => `"${createHash('sha256').update(value).digest('hex')}"`
 
-  const persist = async (entry: StylesCacheEntry): Promise<void> => {
+  // 内联内容与摘要一起更新：页面首屏直接带上 ETag，客户端第一次刷新就能命中 304，
+  // 不必把刚内联过的几十 KB 再下一遍。
+  const adopt = (value: string): void => {
+    css = value
+    etag = etagOf(value)
+    inline = value.replace(/<\/style/gi, '<\\/style')
+  }
+
+  const persist = async (entry: StylesCacheEntry, files?: CompiledStyles['files']): Promise<boolean> => {
     // 落盘失败只影响下次冷启动的首屏速度，绝不阻断本次下发。
     try {
-      await writeStylesCache(entry)
+      await writeStylesCache(entry, files)
+      return true
     }
     catch (error) {
-      if (disposed)
-        return
-      const message = error instanceof Error ? error.message : String(error)
-      if (message === lastCacheError)
-        return
-      lastCacheError = message
-      ctx.logger.warn(`${PLUGIN_ID}: cannot cache stylesheet at ${stylesCachePath()}: ${message}`)
+      if (!disposed) {
+        const message = error instanceof Error ? error.message : String(error)
+        if (message !== lastCacheError) {
+          lastCacheError = message
+          ctx.logger.warn(`${PLUGIN_ID}: cannot cache stylesheet at ${stylesCachePath()}: ${message}`)
+        }
+      }
+      return false
     }
   }
 
@@ -93,10 +106,16 @@ export async function apply(ctx: HostContext): Promise<void> {
           return
         if (generation !== current)
           continue
-        css = compiled.css
-        etag = etagOf(compiled.css)
-        // 落盘不阻塞下发：写失败只影响下次冷启动的首屏速度。
-        void persist(compiled)
+        adopt(compiled.css)
+        // 落盘不阻塞下发：写失败只影响下次冷启动的首屏速度。摘要没变就不重写
+        // 两份约 83 KB 的文件，也不再 readdir + 逐文件 stat 地 prune。
+        if (compiled.digest !== lastPersistedDigest) {
+          lastPersistedDigest = compiled.digest
+          void persist(compiled, compiled.files).then((saved) => {
+            if (!saved && lastPersistedDigest === compiled.digest)
+              lastPersistedDigest = ''
+          })
+        }
         const warning = warnings.join('\n')
         if (warning && warning !== lastError)
           ctx.logger.warn(`${PLUGIN_ID}: ${warning}`)
@@ -122,13 +141,22 @@ export async function apply(ctx: HostContext): Promise<void> {
   }
 
   // 只在插件图或产物真的变了才重编：没有轮询，空闲时零开销、零定时器。
-  // 事件重复（同一次产物变化既报 rebuilt 又报 graph）是无害的：内容没变时
-  // compilePlugins 内部的内容哈希直接命中缓存，不会再跑一遍 Tailwind。
+  // 一次产物变化会同步先报 rebuilt、再报 graph：用微任务合并同一批事件，
+  // 避免同一次重建跑两遍；编译期间到达的事件仍由 generation 触发补跑。
+  let scheduled = false
   const invalidate = (): void => {
     if (disposed)
       return
     generation++
-    void refresh().catch(fail)
+    if (pending || scheduled)
+      return
+    scheduled = true
+    queueMicrotask(() => {
+      scheduled = false
+      if (disposed)
+        return
+      void refresh().catch(fail)
+    })
   }
 
   ctx.effect(() => ctx.clientModules.onGraphChanged(invalidate))
@@ -179,7 +207,8 @@ export async function apply(ctx: HostContext): Promise<void> {
       rows.push({
         kind: 'html',
         placement: 'head',
-        html: `<style data-plugin="${PLUGIN_ID}" data-plugin-css="utilities">${css.replace(/<\/style/gi, '<\\/style')}</style>`,
+        // ETag 用单引号包住（值本身带双引号），客户端接管标签后直接拿它做首个条件请求。
+        html: `<style data-plugin="${PLUGIN_ID}" data-plugin-css="utilities" data-etag='${etag}'>${inline}</style>`,
       })
       return
     }
@@ -193,8 +222,9 @@ export async function apply(ctx: HostContext): Promise<void> {
   try {
     const entry = await readStylesCache()
     if (!disposed && entry && !css) {
-      css = entry.css
-      etag = etagOf(entry.css)
+      adopt(entry.css)
+      // 磁盘上已经是这份摘要了：本轮若算出同一个 digest，不必再写一遍同样两份文件。
+      lastPersistedDigest = entry.digest
     }
   }
   catch (error) {

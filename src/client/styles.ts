@@ -24,7 +24,9 @@ export function mountStyles(ctx: ClientContext): () => void {
   }
 
   const controller = new AbortController()
-  let etag = ''
+  // 首屏宿主已经把样式连同 ETag 一起内联了：第一个条件请求就能 304，
+  // 不必把刚下发过的几十 KB 再取一遍。没有内联标签（boot 覆盖层）时从空开始。
+  let etag = existing?.dataset.etag ?? ''
   let disposed = false
   let inFlight: Promise<void> | undefined
   let queued = false

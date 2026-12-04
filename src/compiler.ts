@@ -1,13 +1,15 @@
 import type { Config } from 'tailwindcss'
+import type { CachedBundleFile } from './cache'
 import { createHash } from 'node:crypto'
 import { readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import process from 'node:process'
 import { pathToFileURL } from 'node:url'
 import { Scanner } from '@tailwindcss/oxide'
 import postcss from 'postcss'
 import { compile } from 'tailwindcss'
-import { readStylesVariant } from './cache'
+import { readBundleFileCache, readStylesVariant } from './cache'
 
 type Data = string | number | boolean | null | Data[] | { [key: string]: Data }
 interface ObjectData { [key: string]: Data }
@@ -33,13 +35,124 @@ function remember(digest: string, css: string): void {
     memoryCache.delete(oldest.value)
 }
 
+/**
+ * 逐文件产物缓存：按 (size, mtimeMs, ctimeMs) 判定文件是否还是同一份内容，命中时
+ * 不再读盘、重算哈希或重扫类名。只保留摘要与候选类名，不驻留几十 MB 正文。
+ * 宿主 `rebuilt()` 也用同一组 stat 判定产物是否变化，语义一致；`cp -p` 这类
+ * 保时间戳的写入理论上会漏判，属于已知取舍。
+ */
+const scannedFiles = new Map<string, CachedBundleFile>()
+let scannedFilesLoaded: Promise<void> | undefined
+
+/** 保时间戳的写入（`cp -p`、从备份恢复）可能骗过 stat：需要强制重读时设这个开关。 */
+const forceRescan = process.env.DSH_TAIWIND_FORCE_RESCAN === '1'
+
+async function loadScannedFiles(): Promise<void> {
+  if (forceRescan)
+    return
+  scannedFilesLoaded ??= readBundleFileCache().then((files) => {
+    for (const file of files) {
+      if (!scannedFiles.has(file.path))
+        scannedFiles.set(file.path, file)
+    }
+  })
+  return scannedFilesLoaded
+}
+
+async function readBundle(file: string): Promise<CachedBundleFile> {
+  const info = await stat(file)
+  const cached = forceRescan ? undefined : scannedFiles.get(file)
+  if (cached && cached.size === info.size && cached.mtimeMs === info.mtimeMs && cached.ctimeMs === info.ctimeMs)
+    return cached
+  const content = await readFile(file, 'utf8')
+  const record: CachedBundleFile = {
+    path: file,
+    size: info.size,
+    mtimeMs: info.mtimeMs,
+    ctimeMs: info.ctimeMs,
+    contentHash: createHash('sha256').update(content).digest('hex'),
+    candidates: new Scanner({}).scanFiles([{ content, extension: extname(file).slice(1) }]),
+  }
+  scannedFiles.set(file, record)
+  return record
+}
+
+/** 最近一次成功构建的编译器：样式输入不变时，候选类名的增量只重建 utility 部分。 */
+interface ReusableCompiler {
+  styleKey: string
+  candidates: Set<string>
+  css: string
+  compiler: Awaited<ReturnType<typeof compile>>
+}
+let reusable: ReusableCompiler | undefined
+
+let themeSource: Promise<string> | undefined
+let utilitiesSource: Promise<string> | undefined
+
+function sameCandidates(left: Set<string>, right: Set<string>): boolean {
+  if (left.size !== right.size)
+    return false
+  for (const candidate of left) {
+    if (!right.has(candidate))
+      return false
+  }
+  return true
+}
+
+function isSupersetOf(candidates: Set<string>, subset: Set<string>): boolean {
+  for (const candidate of subset) {
+    if (!candidates.has(candidate))
+      return false
+  }
+  return true
+}
+
+interface PackageManifest {
+  name?: unknown
+  type?: unknown
+  dsh?: { taiwind?: unknown }
+}
+
+interface ManifestCacheEntry {
+  size: number
+  mtimeMs: number
+  ctimeMs: number
+  manifest: PackageManifest
+}
+
+/**
+ * 进程内缓存 package.json：事件路径每轮都要找包根、读样式入口，但清单内容
+ * 平时不变。stat 变了才重读，package.json 的增删改仍然即时生效。
+ */
+const manifests = new Map<string, ManifestCacheEntry>()
+
+async function readManifest(directory: string): Promise<PackageManifest | undefined> {
+  const path = join(directory, 'package.json')
+  try {
+    const info = await stat(path)
+    const cached = manifests.get(path)
+    if (cached && cached.size === info.size && cached.mtimeMs === info.mtimeMs && cached.ctimeMs === info.ctimeMs)
+      return cached.manifest
+    const manifest = JSON.parse(await readFile(path, 'utf8')) as PackageManifest
+    manifests.set(path, { size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs, manifest })
+    return manifest
+  }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      manifests.delete(path)
+      return undefined
+    }
+    throw error
+  }
+}
+
 async function nativeModule(configPath: string, root: string): Promise<boolean> {
   const extension = extname(configPath)
   if (extension === '.mjs')
     return true
   if (extension === '.cjs')
     return false
-  return (JSON.parse(await readFile(join(root, 'package.json'), 'utf8')) as { type?: string }).type === 'module'
+  return (await readManifest(root))?.type === 'module'
 }
 
 // ponytail: ESM 配置自身按内容哈希热重载，它 import 的模块要重启进程；CJS 走 require 缓存清理可全量刷新。
@@ -161,15 +274,9 @@ function checkAliases(extend: ObjectData, owner: string, aliases: Map<string, { 
 
 async function packageRoot(path: string, id: string): Promise<string> {
   for (let directory = dirname(path); ;) {
-    try {
-      const manifest = JSON.parse(await readFile(join(directory, 'package.json'), 'utf8')) as { name?: unknown }
-      if (manifest.name === id)
-        return directory
-    }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
-        throw error
-    }
+    const manifest = await readManifest(directory)
+    if (manifest?.name === id)
+      return directory
     const parent = dirname(directory)
     if (parent === directory)
       throw new Error(`${id}: cannot find an owning package.json for ${path}`)
@@ -178,21 +285,24 @@ async function packageRoot(path: string, id: string): Promise<string> {
 }
 
 async function bundles(directory: string): Promise<string[]> {
-  const files: string[] = []
-  for (const item of (await readdir(directory, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
-    if (item.name === 'node_modules' || item.name === 'archive' || item.isSymbolicLink())
-      continue
-    const path = join(directory, item.name)
-    if (item.isDirectory())
-      files.push(...await bundles(path))
-    else if (item.isFile() && bundlePattern.test(item.name))
-      files.push(path)
-  }
-  return files
+  // 子目录并行递归，顺序仍由目录名排序决定：摘要与候选聚合保持稳定。
+  const lists = await Promise.all((await readdir(directory, { withFileTypes: true }))
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map(async (item) => {
+      if (item.name === 'node_modules' || item.name === 'archive' || item.isSymbolicLink())
+        return []
+      const path = join(directory, item.name)
+      if (item.isDirectory())
+        return bundles(path)
+      return item.isFile() && bundlePattern.test(item.name) ? [path] : []
+    }))
+  return lists.flat()
 }
 
 async function cssEntry(root: string, owner: string): Promise<string | undefined> {
-  const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')) as { dsh?: { taiwind?: unknown } }
+  const manifest = await readManifest(root)
+  if (!manifest)
+    throw new Error(`${owner}: cannot find an owning package.json for ${root}`)
   const entry = manifest.dsh?.taiwind
   if (entry === undefined) {
     // ponytail: 只提示包根这个最常见的位置；其他旧位置静默忽略，升级文档已说明。
@@ -216,16 +326,20 @@ export interface CompiledStyles {
   digest: string
   /** 每个插件条目及其产物集合的摘要，落盘后用于「条目超集」复用。 */
   entries: Record<string, string>
+  /** 本次图里每个产物的 stat 与候选类名，落盘后供下次启动跳过读盘、哈希与扫描。 */
+  files?: CachedBundleFile[]
 }
 
 export async function compilePlugins(entries: { id: string, path: string }[], onWarning?: (message: string) => void): Promise<CompiledStyles> {
+  await loadScannedFiles()
   const hash = createHash('sha256')
-  const bundleFiles: { file: string, content: string }[] = []
+  const candidates = new Set<string>()
+  const digested = new Set<string>()
+  const currentFiles = new Map<string, CachedBundleFile>()
   const extend: ObjectData = Object.create(null)
   const merged: ObjectData = { theme: { extend } }
   const owners = new Map<string, string>()
   const aliases = new Map<string, { value: string, owner: string }>()
-  const scanned = new Map<string, { content: string, contentHash: string }>()
   const entryDigests: Record<string, string> = {}
   const stylesheets = new Map<string, string>()
   const cssImports: string[] = []
@@ -342,18 +456,21 @@ export async function compilePlugins(entries: { id: string, path: string }[], on
     const root = await packageRoot(path, entry.id)
     hash.update(JSON.stringify([entry.id, path]))
     const owned = createHash('sha256').update(JSON.stringify([entry.id, path]))
-    // ponytail: 摘要按产物内容寻址，不看 mtime —— cp -p、从备份恢复这类「内容变了时间戳更旧」
-    // 或者「时间戳变了内容没变」都不会误判。读到的内容直接交给扫描器，命中与否都只读一遍。
-    for (const file of await bundles(dirname(path))) {
-      let item = scanned.get(file)
-      if (!item) {
-        const content = await readFile(file, 'utf8')
-        item = { content, contentHash: createHash('sha256').update(content).digest('hex') }
-        scanned.set(file, item)
-        hash.update(JSON.stringify([file, item.contentHash]))
-        bundleFiles.push({ file, content })
+    // 摘要仍按产物内容寻址，不看 mtime：stat 只用来判断「这份内容是否已经读过」，
+    // cp -p、从备份恢复这类「内容变了时间戳更旧」仍会重读，时间戳变了内容没变则复用缓存。
+    const files = await bundles(dirname(path))
+    const records = await Promise.all(files.map(file => readBundle(file)))
+    for (let index = 0; index < files.length; index++) {
+      const file = files[index]
+      const record = records[index]
+      currentFiles.set(file, record)
+      if (!digested.has(file)) {
+        digested.add(file)
+        hash.update(JSON.stringify([file, record.contentHash]))
       }
-      owned.update(JSON.stringify([file, item.contentHash]))
+      owned.update(JSON.stringify([file, record.contentHash]))
+      for (const candidate of record.candidates)
+        candidates.add(candidate)
     }
     entryDigests[entry.id] = owned.digest('hex')
     const stylesheet = await cssEntry(root, entry.id)
@@ -374,41 +491,73 @@ export async function compilePlugins(entries: { id: string, path: string }[], on
   }
   if (!Object.hasOwn(merged, 'darkMode'))
     merged.darkMode = 'class'
-  const theme = await readFile(new URL(import.meta.resolve('tailwindcss/theme.css')), 'utf8')
-  const utilities = await readFile(new URL(import.meta.resolve('tailwindcss/utilities.css')), 'utf8')
+  // Tailwind 自带的 theme/utilities 每次编译都读一遍没有意义：进程内读一次即可。
+  const theme = await (themeSource ??= readFile(new URL(import.meta.resolve('tailwindcss/theme.css')), 'utf8'))
+  const utilities = await (utilitiesSource ??= readFile(new URL(import.meta.resolve('tailwindcss/utilities.css')), 'utf8'))
   hash.update(JSON.stringify([theme, utilities]))
   const digest = hash.digest('hex')
   for (const warning of warnings)
     onWarning?.(warning)
   const remembered = memoryCache.get(digest)
   if (remembered)
-    return { css: remembered, digest, entries: entryDigests }
+    return { css: remembered, digest, entries: entryDigests, files: [...currentFiles.values()] }
   const stored = await readStylesVariant(digest, entryDigests)
   if (stored) {
     remember(digest, stored)
-    return { css: stored, digest, entries: entryDigests }
+    return { css: stored, digest, entries: entryDigests, files: [...currentFiles.values()] }
   }
-  const sources = bundleFiles.map(({ file, content }) => ({ content, extension: extname(file).slice(1) }))
-  const scanner = new Scanner({})
-  const candidates = scanner.scanFiles(sources)
-  const imports = cssImports.map(path => `@import ${JSON.stringify(path.replaceAll('\\', '/'))};`).join('\n')
-  const compiler = await compile(`@layer theme, base, components, utilities;\n@layer theme {\n${theme}\n}\n${imports}\n@layer utilities {\n${utilities}\n}\n@config "dsh-taiwind:merged";`, {
-    loadModule: async (id) => {
-      if (id !== 'dsh-taiwind:merged')
-        throw new Error(`Unexpected Tailwind module: ${id}`)
-      return { path: id, base: '', module: merged as Config }
-    },
-    loadStylesheet: async (id) => {
-      const path = resolve(id)
-      const content = stylesheets.get(path)
-      if (content === undefined)
-        throw new Error(`Unexpected Tailwind stylesheet: ${id}`)
-      return { path, base: dirname(path), content }
-    },
-  })
-  if (compiler.sources.length || (compiler.root !== null && compiler.root !== 'none'))
-    throw new Error('Tailwind source(...) directory scanning is not supported; file candidates come from client bundles')
-  const css = compiler.build(candidates)
+
+  // 样式输入（合并后的配置、CSS 定义、Tailwind 自带的 theme/utilities）不变时，
+  // 同一份编译器的候选集只会增长：Tailwind 的 build() 对超集做增量重建，产物与
+  // 全量编译逐字节一致；候选集回缩则必须重新 compile()，否则会保留已删除的类。
+  const styleKey = createHash('sha256').update(JSON.stringify([
+    canonical(merged as Data),
+    theme,
+    utilities,
+    [...stylesheets.entries()].sort(([left], [right]) => left.localeCompare(right)),
+    cssImports,
+  ])).digest('hex')
+  const buildFresh = async (): Promise<string> => {
+    const imports = cssImports.map(path => `@import ${JSON.stringify(path.replaceAll('\\', '/'))};`).join('\n')
+    const compiler = await compile(`@layer theme, base, components, utilities;\n@layer theme {\n${theme}\n}\n${imports}\n@layer utilities {\n${utilities}\n}\n@config "dsh-taiwind:merged";`, {
+      loadModule: async (id) => {
+        if (id !== 'dsh-taiwind:merged')
+          throw new Error(`Unexpected Tailwind module: ${id}`)
+        return { path: id, base: '', module: merged as Config }
+      },
+      loadStylesheet: async (id) => {
+        const path = resolve(id)
+        const content = stylesheets.get(path)
+        if (content === undefined)
+          throw new Error(`Unexpected Tailwind stylesheet: ${id}`)
+        return { path, base: dirname(path), content }
+      },
+    })
+    if (compiler.sources.length || (compiler.root !== null && compiler.root !== 'none'))
+      throw new Error('Tailwind source(...) directory scanning is not supported; file candidates come from client bundles')
+    const css = compiler.build([...candidates])
+    reusable = { styleKey, candidates, css, compiler }
+    return css
+  }
+  let css: string
+  if (reusable?.styleKey === styleKey) {
+    if (sameCandidates(reusable.candidates, candidates)) {
+      // 内容摘要变了但候选类名没变（改文案/注释）：产物必然相同。
+      css = reusable.css
+    }
+    else if (isSupersetOf(candidates, reusable.candidates)) {
+      css = reusable.compiler.build([...candidates])
+      reusable.candidates = candidates
+      reusable.css = css
+    }
+    else {
+      // 候选集回缩：复用会让已删除的类继续留在产物里，只能重建编译器。
+      css = await buildFresh()
+    }
+  }
+  else {
+    css = await buildFresh()
+  }
   remember(digest, css)
-  return { css, digest, entries: entryDigests }
+  return { css, digest, entries: entryDigests, files: [...currentFiles.values()] }
 }

@@ -26,6 +26,19 @@ beforeEach(async () => {
   process.env.DSH_HOME = dshHome
 })
 
+/** 落盘是「不阻塞下发」的异步写：用例结束时那次写可能还在飞，带退避重试地清理。 */
+async function removeHome(directory: string): Promise<void> {
+  for (let attempt = 0; attempt < 25; attempt++) {
+    try {
+      await rm(directory, { recursive: true, force: true })
+      return
+    }
+    catch {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+  }
+}
+
 afterEach(async () => {
   await fiber?.dispose()
   fiber = undefined
@@ -33,7 +46,7 @@ afterEach(async () => {
     delete process.env.DSH_HOME
   else
     process.env.DSH_HOME = originalHome
-  await rm(dshHome, { recursive: true, force: true })
+  await removeHome(dshHome)
 })
 
 it('serves the stylesheet only to a Peer the connection authentication provider admits', async () => {

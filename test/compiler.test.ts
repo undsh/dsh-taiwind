@@ -2,16 +2,32 @@ import { mkdir, mkdtemp, rm, symlink, utimes, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
+import { Scanner } from '@tailwindcss/oxide'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { writeStylesCache } from '../src/cache'
 import { compilePlugins as compile } from '../src/compiler'
 
 const build = vi.hoisted(() => vi.fn())
+const scans = vi.hoisted(() => [] as { files: number, bytes: number }[])
 
 // 数一数真正跑了几次 Tailwind：缓存命中的判据就是「这次没跑」。
 vi.mock('tailwindcss', async (importOriginal) => {
   const actual = await importOriginal<typeof import('tailwindcss')>()
   return { ...actual, compile: build.mockImplementation(actual.compile) }
+})
+
+// 数一数扫描器被喂了多少文件：命中逐文件缓存时一个文件都不该重扫。
+vi.mock('@tailwindcss/oxide', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@tailwindcss/oxide')>()
+  class CountingScanner {
+    private readonly inner = new actual.Scanner({})
+
+    scanFiles(sources: { content: string, extension: string }[]): string[] {
+      scans.push({ files: sources.length, bytes: sources.reduce((sum, source) => sum + source.content.length, 0) })
+      return this.inner.scanFiles(sources)
+    }
+  }
+  return { ...actual, Scanner: CountingScanner }
 })
 
 /** 现有断言只关心产物文本；摘要与条目由下面的缓存用例单独覆盖。 */
@@ -25,6 +41,7 @@ const originalHome = process.env.DSH_HOME
 
 beforeEach(async () => {
   build.mockClear()
+  scans.splice(0)
   // 每个用例用独立的 `$DSH_HOME`，避免磁盘缓存互相污染。
   dshHome = await mkdtemp(join(tmpdir(), 'dsh-taiwind-home-'))
   process.env.DSH_HOME = dshHome
@@ -312,10 +329,104 @@ describe('compilePlugins', () => {
   })
 })
 
+describe('incremental compilation', () => {
+  it('unions per-file scans exactly like one combined scan', () => {
+    const sources = [
+      { content: 'const classes = "w-xl md:w-full"', extension: 'js' },
+      { content: 'export default "dark:w-xl w-[37px] hover:bg-[#123456]"', extension: 'mjs' },
+    ]
+    const combined = new Set(new Scanner({}).scanFiles(sources))
+    const separate = new Set(sources.flatMap(source => new Scanner({}).scanFiles([source])))
+    expect([...separate].sort()).toEqual([...combined].sort())
+  })
+
+  it('does not re-read or rescan bundles when nothing changed', async () => {
+    const first = await plugin('first', '"w-xl"', 'export default { theme: { extend: { width: { stable: "11px" } } } }')
+    const css = await compilePlugins([first])
+    expect(css).toContain('.w-xl')
+    expect(scans).toHaveLength(1)
+    expect(await compilePlugins([first])).toBe(css)
+    // 第二轮只有 stat：既不重读产物，也不重扫类名。
+    expect(scans).toHaveLength(1)
+  })
+
+  it('reuses the compiler when a changed bundle only adds candidates', async () => {
+    const first = await plugin('first', '"w-xl"', 'export default { theme: { extend: { width: { incremental: "13px" } } } }')
+    await compilePlugins([first])
+    expect(build).toHaveBeenCalledOnce()
+    expect(scans).toHaveLength(1)
+
+    await writeFile(first.path, '"w-xl w-full"')
+    const next = await compilePlugins([first])
+    expect(next).toContain('.w-xl')
+    expect(next).toContain('.w-full')
+    // 只重扫改动的那一个文件；没有重新 compile()，只在旧编译器上增量 build。
+    expect(scans).toHaveLength(2)
+    expect(scans[1].files).toBe(1)
+    expect(build).toHaveBeenCalledOnce()
+
+    // 增量产物必须与全新进程的全量编译逐字节一致。
+    vi.resetModules()
+    const fresh = await import('../src/compiler')
+    const cold = await fresh.compilePlugins([first])
+    expect(cold.css).toBe(next)
+  })
+
+  it('reuses the produced CSS when only non-class bundle content changes', async () => {
+    const first = await plugin('first', '"w-xl w-full"', 'export default { theme: { extend: { width: { reuse: "17px" } } } }')
+    const cold = await compile([first])
+    expect(cold.css).toContain('.w-full')
+    const scanned = scans.length
+
+    // 同一个候选集，只调整类名顺序：内容摘要变了，产物不应该重建。
+    await writeFile(first.path, '"w-full w-xl"')
+    const warm = await compile([first])
+    expect(warm.css).toBe(cold.css)
+    expect(build).toHaveBeenCalledOnce()
+    expect(scans.length).toBe(scanned + 1)
+  })
+
+  it('falls back to a full compile when a class disappears', async () => {
+    const first = await plugin('first', '"w-xl w-full"', 'export default { theme: { extend: { width: { shrink: "19px" } } } }')
+    await compilePlugins([first])
+    expect(build).toHaveBeenCalledOnce()
+
+    await writeFile(first.path, '"w-xl"')
+    const next = await compilePlugins([first])
+    expect(next).toContain('.w-xl')
+    expect(next).not.toContain('.w-full')
+    expect(build).toHaveBeenCalledTimes(2)
+  })
+
+  it('seeds the stat cache from the persisted manifest so a fresh process only scans changed files', async () => {
+    const first = await plugin('first', '"w-xl"', 'export default { theme: { extend: { width: { manifest: "23px" } } } }')
+    const cold = await compile([first])
+    await writeStylesCache(cold)
+
+    await writeFile(first.path, '"w-xl w-full"')
+    vi.resetModules()
+    const fresh = await import('../src/compiler')
+    const scanned = scans.length
+    const next = await fresh.compilePlugins([first])
+    expect(next.css).toContain('.w-full')
+    // 清单命中：只读、只扫改动的那一个文件。
+    expect(scans.length).toBe(scanned + 1)
+    expect(scans.at(-1)!.files).toBe(1)
+
+    await writeFile(first.path, '"w-xl w-full h-full"')
+    const built = await fresh.compilePlugins([first])
+    expect(built.css).toContain('.h-full')
+    // 第二次改动继续走增量：只扫改动文件，不再 compile()。
+    expect(scans.length).toBe(scanned + 2)
+    expect(build).toHaveBeenCalledTimes(2)
+  })
+})
+
 describe('stylesheet cache', () => {
   it('reuses the persisted result in a fresh process instead of compiling again', async () => {
     const first = await plugin('first', '"w-xl"')
-    const cold = await compile([first])
+    vi.resetModules()
+    const cold = await (await import('../src/compiler')).compilePlugins([first])
     expect(build).toHaveBeenCalledOnce()
     await writeStylesCache(cold)
 
@@ -330,7 +441,8 @@ describe('stylesheet cache', () => {
 
   it('keys the digest on bundle contents, so touching a file still hits', async () => {
     const first = await plugin('first', '"w-xl"')
-    const cold = await compile([first])
+    vi.resetModules()
+    const cold = await (await import('../src/compiler')).compilePlugins([first])
     await writeStylesCache(cold)
     const later = new Date(Date.now() + 60_000)
     await utimes(first.path, later, later)
@@ -344,7 +456,8 @@ describe('stylesheet cache', () => {
   it('reuses a superset graph result when this process only sees part of the graph', async () => {
     const first = await plugin('first', '"w-xl"')
     const second = await plugin('second', '"w-full"')
-    const wide = await compile([first, second])
+    vi.resetModules()
+    const wide = await (await import('../src/compiler')).compilePlugins([first, second])
     await writeStylesCache(wide)
 
     vi.resetModules()
@@ -358,7 +471,8 @@ describe('stylesheet cache', () => {
   it('does not reuse a superset when a shared entry changed', async () => {
     const first = await plugin('first', '"w-xl"')
     const second = await plugin('second', '"w-full"')
-    await writeStylesCache(await compile([first, second]))
+    vi.resetModules()
+    await writeStylesCache(await (await import('../src/compiler')).compilePlugins([first, second]))
     await writeFile(first.path, '"w-lg"')
 
     vi.resetModules()
