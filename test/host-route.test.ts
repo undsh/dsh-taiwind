@@ -111,13 +111,17 @@ it.each([0, 1])('keeps CSS live after removing entry %i and releases it after th
   await Promise.all(plugins)
   expect([graph.size, rebuilt.size]).toEqual([1, 1])
   expect(injections()).toHaveLength(1)
-  expect(await (await request()).text()).not.toContain('.w-notes-panel')
+  const initial = await request()
+  expect(initial.status).toBe(200)
+  expect(await initial.text()).not.toContain('.w-notes-panel')
 
   await plugins[first].dispose()
   entries.push({ id: 'example-2' })
   for (const notify of graph)
     notify()
-  expect(await (await request()).text()).toContain('.w-notes-panel')
+  const updated = await request()
+  expect(updated.status).toBe(200)
+  expect(await updated.text()).toContain('.w-notes-panel')
   expect(injections()).toHaveLength(1)
 
   await plugins[1 - first].dispose()
@@ -136,6 +140,32 @@ it('keeps independent hosts alive separately', async () => {
   await plugin.dispose()
   expect((await a.request()).status).toBe(404)
   expect((await b.request()).status).toBe(200)
+})
+
+it('retries after a failed shared activation without taking over an existing route', async () => {
+  const { root, request, graph, rebuilt } = await startHost()
+  const unregister = root.webServer.register({
+    kind: 'exact',
+    path: '/plugins/taiwind.css',
+    auth: 'required',
+    handler: (_req, res) => { res.end('existing') },
+  })
+  const results = await Promise.allSettled([root.plugin(taiwind), root.plugin(taiwind)])
+  expect(results.map(r => r.status)).toEqual(['rejected', 'rejected'])
+  expect([graph.size, rebuilt.size]).toEqual([0, 0])
+  expect(await (await request()).text()).toBe('existing')
+  unregister()
+  await root.plugin(taiwind)
+  expect(await (await request()).text()).toContain('.w-full')
+})
+
+it('refuses to serve a different graph on an occupied stylesheet URL', async () => {
+  const { root, request } = await startHost()
+  await root.plugin(taiwind)
+  const isolated = root.isolate('clientModules')
+  isolated.provide('clientModules', root.get('clientModules'))
+  await expect(Promise.resolve(isolated.plugin(taiwind))).rejects.toThrow(/clientModules/)
+  expect((await request()).status).toBe(200)
 })
 
 it('declares the authentication service and a required-auth route', () => {

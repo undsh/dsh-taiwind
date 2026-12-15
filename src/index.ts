@@ -48,7 +48,51 @@ function bootMarkup(): string {
   return `<div id="${BOOT_ROOT_ID}" role="status" aria-live="polite"><div class="dsh-taiwind-boot-card"><div class="dsh-taiwind-boot-wordmark">${BOOT_WORDMARK}</div><div class="dsh-taiwind-boot-spinner" aria-hidden="true"></div><div class="dsh-taiwind-boot-hint">${BOOT_HINT}</div></div></div>`
 }
 
+type Services = NonNullable<HostContext['fiber']['committed']>
+const stylesheets = new WeakMap<Services[string], {
+  services: Services
+  refs: number
+  worker: ReturnType<HostContext['plugin']>
+}>()
+
 export async function apply(ctx: HostContext): Promise<void> {
+  const services = ctx.fiber?.committed
+  if (!services?.webServer)
+    return serveStyles(ctx)
+
+  // 同一服务在不同入口下有不同代理，按 Cordis 已绑定的服务记录共享路由。
+  const { webServer } = services
+  // 在 effect 内启动，确保即便插件发布时同步卸载入口，Cordis 也能回收它。
+  let ready: ReturnType<HostContext['plugin']>
+  ctx.effect(() => {
+    let shared = stylesheets.get(webServer)
+    if (!shared) {
+      let scope = webServer.ctx
+      for (const key of inject)
+        scope = scope.isolate(key, services[key].isolate)
+      const worker = scope.plugin({ name, inject, apply: serveStyles })
+      shared = { services, refs: 0, worker }
+      stylesheets.set(webServer, shared)
+    }
+    else {
+      for (const key of inject) {
+        if (shared.services[key] !== services[key])
+          throw new Error(`${PLUGIN_ID}: cannot share /${STYLESHEET_PATH} across different ${key} services`)
+      }
+    }
+    shared.refs++
+    ready = shared.worker
+    return () => {
+      if (--shared.refs === 0) {
+        stylesheets.delete(webServer)
+        return shared.worker.dispose()
+      }
+    }
+  })
+  await ready!
+}
+
+async function serveStyles(ctx: HostContext): Promise<void> {
   let css = ''
   let inline = ''
   let etag = ''
