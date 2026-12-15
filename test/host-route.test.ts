@@ -7,7 +7,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { ConnectionAuthentication, HostConnectionService } from '@deepseek-ai/dsh-client-connection'
 import { WebServer } from '@deepseek-ai/dsh-host-webserver'
 import { afterEach, beforeEach, expect, it } from 'vitest'
-import { apply, inject } from '../src/index'
+import * as taiwind from '../src/index'
 
 /**
  * 真实宿主链路：0.2.3 起 WebServer 在派发前按路由的 `auth` 策略走
@@ -16,10 +16,9 @@ import { apply, inject } from '../src/index'
  * 既不是匿名可取，也不会因为插件自己校验凭据而 400。
  */
 
-const clientBundle = fileURLToPath(new URL('../examples/example-1/lib/client.js', import.meta.url))
 const originalHome = process.env.DSH_HOME
 let dshHome = ''
-let fiber: { dispose: () => Promise<void> } | undefined
+const hosts: Context[] = []
 
 beforeEach(async () => {
   dshHome = await mkdtemp(join(tmpdir(), 'dsh-taiwind-host-'))
@@ -40,8 +39,8 @@ async function removeHome(directory: string): Promise<void> {
 }
 
 afterEach(async () => {
-  await fiber?.dispose()
-  fiber = undefined
+  for (const root of hosts.splice(0))
+    await root.fiber.dispose()
   if (originalHome === undefined)
     delete process.env.DSH_HOME
   else
@@ -49,13 +48,12 @@ afterEach(async () => {
   await removeHome(dshHome)
 })
 
-it('serves the stylesheet only to a Peer the connection authentication provider admits', async () => {
+async function startHost() {
   const root = new Context()
+  hosts.push(root)
   const authentication = new ConnectionAuthentication(root)
   const connection = new HostConnectionService(root, [])
-  fiber = root.plugin(WebServer, { host: '127.0.0.1', port: 0 }) as unknown as { dispose: () => Promise<void> }
-  for (let attempt = 0; attempt < 500 && root.webServer?.port === undefined; attempt++)
-    await new Promise(resolve => setTimeout(resolve, 10))
+  await root.plugin(WebServer, { host: '127.0.0.1', port: 0 })
   const port = root.webServer.port
   expect(port).toBeTypeOf('number')
 
@@ -66,16 +64,31 @@ it('serves the stylesheet only to a Peer the connection authentication provider 
       return headers['x-test-token'] === 'ok' ? connection.browserPeer : undefined
     },
   })
+  const entries = [{ id: 'example-1' }]
+  const graph = new Set<() => void>()
+  const rebuilt = new Set<() => void>()
   root.provide('clientModules', {
-    graph: () => ({ entries: [{ id: 'example-1' }] }),
-    clientPath: () => clientBundle,
-    onGraphChanged: () => () => {},
-    onRebuilt: () => () => {},
+    graph: () => ({ entries }),
+    clientPath: (id: string) => fileURLToPath(new URL(`../examples/${id}/lib/client.js`, import.meta.url)),
+    onGraphChanged(callback: () => void) {
+      graph.add(callback)
+      return () => graph.delete(callback)
+    },
+    onRebuilt(callback: () => void) {
+      rebuilt.add(callback)
+      return () => rebuilt.delete(callback)
+    },
   })
-
-  await apply(root as never)
-
   const url = `http://127.0.0.1:${port}/plugins/taiwind.css`
+  const request = () => fetch(url, { headers: { 'x-test-token': 'ok' } })
+  const injections = () => root.webServer.collectIndexInjections(connection.browserPeer)
+  return { root, url, request, injections, graph, rebuilt, entries }
+}
+
+it('serves the stylesheet only to a Peer the connection authentication provider admits', async () => {
+  const { root, url } = await startHost()
+  await root.plugin(taiwind)
+
   expect((await fetch(url)).status).toBe(401)
 
   const admitted = await fetch(url, { headers: { 'x-test-token': 'ok' } })
@@ -92,6 +105,69 @@ it('serves the stylesheet only to a Peer the connection authentication provider 
   expect((await fetch(url, { method: 'POST', headers: { 'x-test-token': 'ok' } })).status).toBe(405)
 })
 
+it.each([0, 1])('keeps CSS live after removing entry %i and releases it after the last entry', async (first) => {
+  const { root, request, injections, graph, rebuilt, entries } = await startHost()
+  const plugins = [root.plugin(taiwind), root.plugin(taiwind)]
+  await Promise.all(plugins)
+  expect([graph.size, rebuilt.size]).toEqual([1, 1])
+  expect(injections()).toHaveLength(1)
+  const initial = await request()
+  expect(initial.status).toBe(200)
+  expect(await initial.text()).not.toContain('.w-notes-panel')
+
+  await plugins[first].dispose()
+  entries.push({ id: 'example-2' })
+  for (const notify of graph)
+    notify()
+  const updated = await request()
+  expect(updated.status).toBe(200)
+  expect(await updated.text()).toContain('.w-notes-panel')
+  expect(injections()).toHaveLength(1)
+
+  await plugins[1 - first].dispose()
+  expect([graph.size, rebuilt.size]).toEqual([0, 0])
+  expect(injections()).toHaveLength(0)
+  expect((await request()).status).toBe(404)
+  await root.plugin(taiwind)
+  expect((await request()).status).toBe(200)
+})
+
+it('keeps independent hosts alive separately', async () => {
+  const a = await startHost()
+  const b = await startHost()
+  const plugin = a.root.plugin(taiwind)
+  await Promise.all([plugin, b.root.plugin(taiwind)])
+  await plugin.dispose()
+  expect((await a.request()).status).toBe(404)
+  expect((await b.request()).status).toBe(200)
+})
+
+it('retries after a failed shared activation without taking over an existing route', async () => {
+  const { root, request, graph, rebuilt } = await startHost()
+  const unregister = root.webServer.register({
+    kind: 'exact',
+    path: '/plugins/taiwind.css',
+    auth: 'required',
+    handler: (_req, res) => { res.end('existing') },
+  })
+  const results = await Promise.allSettled([root.plugin(taiwind), root.plugin(taiwind)])
+  expect(results.map(r => r.status)).toEqual(['rejected', 'rejected'])
+  expect([graph.size, rebuilt.size]).toEqual([0, 0])
+  expect(await (await request()).text()).toBe('existing')
+  unregister()
+  await root.plugin(taiwind)
+  expect(await (await request()).text()).toContain('.w-full')
+})
+
+it('refuses to serve a different graph on an occupied stylesheet URL', async () => {
+  const { root, request } = await startHost()
+  await root.plugin(taiwind)
+  const isolated = root.isolate('clientModules')
+  isolated.provide('clientModules', root.get('clientModules'))
+  await expect(Promise.resolve(isolated.plugin(taiwind))).rejects.toThrow(/clientModules/)
+  expect((await request()).status).toBe(200)
+})
+
 it('declares the authentication service and a required-auth route', () => {
-  expect(inject).toEqual(['clientModules', 'webServer', 'connection.authentication'])
+  expect(taiwind.inject).toEqual(['clientModules', 'webServer', 'connection.authentication'])
 })

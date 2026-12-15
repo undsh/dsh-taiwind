@@ -708,7 +708,41 @@ function bootVeil() {
 function bootMarkup() {
 	return `<div id="${BOOT_ROOT_ID}" role="status" aria-live="polite"><div class="dsh-taiwind-boot-card"><div class="dsh-taiwind-boot-wordmark">${BOOT_WORDMARK}</div><div class="dsh-taiwind-boot-spinner" aria-hidden="true"></div><div class="dsh-taiwind-boot-hint">${BOOT_HINT}</div></div></div>`;
 }
+const stylesheets = /* @__PURE__ */ new WeakMap();
 async function apply(ctx) {
+	const services = ctx.fiber?.committed;
+	if (!services?.webServer) return serveStyles(ctx);
+	const { webServer } = services;
+	let ready;
+	ctx.effect(() => {
+		let shared = stylesheets.get(webServer);
+		if (!shared) {
+			let scope = webServer.ctx;
+			for (const key of inject) scope = scope.isolate(key, services[key].isolate);
+			const worker = scope.plugin({
+				name,
+				inject,
+				apply: serveStyles
+			});
+			shared = {
+				services,
+				refs: 0,
+				worker
+			};
+			stylesheets.set(webServer, shared);
+		} else for (const key of inject) if (shared.services[key] !== services[key]) throw new Error(`${PLUGIN_ID}: cannot share /${STYLESHEET_PATH} across different ${key} services`);
+		shared.refs++;
+		ready = shared.worker;
+		return () => {
+			if (--shared.refs === 0) {
+				stylesheets.delete(webServer);
+				return shared.worker.dispose();
+			}
+		};
+	});
+	await ready;
+}
+async function serveStyles(ctx) {
 	let css = "";
 	let inline = "";
 	let etag = "";
