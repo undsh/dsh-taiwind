@@ -1,0 +1,50 @@
+{
+  "name": "dsh-taiwind-video",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Bilibili promotional video and cover for dsh-taiwind built with Remotion",
+  "scripts": {
+    "css": "tailwindcss -i src/video.css -o src/generated/video.css",
+    "dev": "pnpm run css && remotion studio src/index.ts",
+    "studio": "pnpm run css && remotion studio src/index.ts",
+    "render": "pnpm run css && remotion render src/index.ts DshTaiwindPromo out/dsh-taiwind-promo.mp4 --codec=h264 --pixel-format=yuv420p --crf=17 --audio-codec=aac --audio-bitrate=320k",
+    "cover": "pnpm run css && remotion still src/index.ts BilibiliCover out/dsh-taiwind-cover.png --image-format=png",
+    "still": "pnpm run css && remotion still src/index.ts BilibiliCover out/dsh-taiwind-cover.png --image-format=png",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@ark-ui/react": "5.40.3",
+    "@base-ui/react": "1.9.0",
+    "@headlessui/react": "2.2.10",
+    "@heroui/react": "3.2.9",
+    "@heroui/styles": "3.2.9",
+    "@hugeicons/core-free-icons": "^4.5.0",
+    "@hugeicons/react": "^1.1.11",
+    "@internationalized/date": "^3.12.4",
+    "@radix-ui/react-dialog": "1.3.5",
+    "@radix-ui/react-select": "^2.4.4",
+    "@radix-ui/react-switch": "^1.4.4",
+    "@radix-ui/react-tabs": "^1.2.4",
+    "@radix-ui/react-tooltip": "^1.4.4",
+    "@remotion/cli": "4.0.550",
+    "@remotion/transitions": "4.0.550",
+    "@tailwindcss/cli": "4.3.3",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "lucide-react": "^1.93.0",
+    "radix-ui": "^1.9.0",
+    "react": "19.1.0",
+    "react-aria": "^3.54.0",
+    "react-aria-components": "^1.23.0",
+    "react-dom": "19.1.0",
+    "recharts": "^3.11.3",
+    "remotion": "4.0.550",
+    "tailwind-merge": "^3.7.3",
+    "tailwindcss": "4.3.3"
+  },
+  "devDependencies": {
+    "@types/react": "19.1.2",
+    "typescript": "5.8.3"
+  }
+}
