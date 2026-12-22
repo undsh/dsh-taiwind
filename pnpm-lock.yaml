@@ -49,6 +49,9 @@ catalogs:
     '@tailwindcss/oxide':
       specifier: 4.3.3
       version: 4.3.3
+    dsh-detach:
+      specifier: ^0.1.0
+      version: 0.1.0
     postcss:
       specifier: 8.5.20
       version: 8.5.20
@@ -87,6 +90,9 @@ importers:
       '@tailwindcss/oxide':
         specifier: 'catalog:'
         version: 4.3.3
+      dsh-detach:
+        specifier: 'catalog:'
+        version: 0.1.0(@deepseek-ai/cordis@4.2.0-alpha.4)
       postcss:
         specifier: 'catalog:'
         version: 8.5.20
@@ -1768,6 +1774,15 @@ packages:
   diff-sequences@29.6.3:
     resolution: {integrity: sha512-EjePK1srD3P08o2j4f0ExnylqRs5B9tJjcp9t1krH2qRi8CCdsYfwe9JgSLurFBWwq4uOlipzfk5fHNvwFKr8Q==}
     engines: {node: ^14.15.0 || ^16.10.0 || >=18.0.0}
+
+  dsh-detach@0.1.0:
+    resolution: {integrity: sha512-zclkf19keAWZ6C8v1ixYQbaCzkJuxUr7o4iUqhQ2eTzYO9+bIZkLbjfdDWKkEOdqxe8m2RqaTH5pmAFSiomyeg==}
+    engines: {node: '>=22.18.0'}
+    peerDependencies:
+      '@deepseek-ai/cordis': ^4.2.0
+    peerDependenciesMeta:
+      '@deepseek-ai/cordis':
+        optional: true
 
   dts-resolver@3.0.0:
     resolution: {integrity: sha512-1T1f+z+4tl9XD+m+0HBgWoL/nm0bOIffyWaUuUSBlFg/86IWvfx+wjNaO/ybU0AJzG9/Mi5hBUgGV6zCmWEN7Q==}
@@ -4338,6 +4353,10 @@ snapshots:
       dequal: 2.0.3
 
   diff-sequences@29.6.3: {}
+
+  dsh-detach@0.1.0(@deepseek-ai/cordis@4.2.0-alpha.4):
+    optionalDependencies:
+      '@deepseek-ai/cordis': 4.2.0-alpha.4
 
   dts-resolver@3.0.0: {}
 

@@ -1,5 +1,6 @@
 import { createRequire } from "node:module";
 import { createHash } from "node:crypto";
+import { detach } from "dsh-detach";
 import { Buffer } from "node:buffer";
 import { mkdir, open, readFile, readdir, realpath, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -712,6 +713,7 @@ const stylesheets = /* @__PURE__ */ new WeakMap();
 async function apply(ctx) {
 	const services = ctx.fiber?.committed;
 	if (!services?.webServer) return serveStyles(ctx);
+	detach(ctx);
 	const { webServer } = services;
 	let ready;
 	ctx.effect(() => {

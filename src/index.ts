@@ -2,6 +2,7 @@ import type { StylesCacheEntry } from './cache'
 import type { CompiledStyles } from './compiler'
 import type { HostContext } from './types'
 import { createHash } from 'node:crypto'
+import { detach } from 'dsh-detach'
 import { readStylesCache, stylesCachePath, writeStylesCache } from './cache'
 import { compilePlugins } from './compiler'
 import { BOOT_HINT, BOOT_REVEAL_DELAY_MS, BOOT_ROOT_ID, BOOT_STYLE_ID, BOOT_WORDMARK, PLUGIN_ID, STYLESHEET_PATH } from './constants'
@@ -59,6 +60,9 @@ export async function apply(ctx: HostContext): Promise<void> {
   const services = ctx.fiber?.committed
   if (!services?.webServer)
     return serveStyles(ctx)
+
+  // 卸载检查跟随各自的 Loader 入口，而不是共享样式服务的生命周期。
+  detach(ctx)
 
   // 同一服务在不同入口下有不同代理，按 Cordis 已绑定的服务记录共享路由。
   const { webServer } = services
