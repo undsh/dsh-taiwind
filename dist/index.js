@@ -669,13 +669,13 @@ async function compilePlugins(entries, onWarning) {
 //#region src/index.ts
 const name = PLUGIN_ID;
 /**
-* `connection.authentication` 是 0.2.3 起唯一的凭据校验入口：宿主 WebServer 在
-* 派发前用它准入本插件的样式表路由。服务缺席时插件不激活，而不是放行请求。
+* `connection:authentication` 是 0.4.0 起唯一的凭据校验入口（Cordis 4.3 起以 `:` 命名关联服务）：
+* 宿主 WebServer 在派发前用它准入本插件的样式表路由。服务缺席时插件不激活，而不是放行请求。
 */
 const inject = [
 	"clientModules",
 	"webServer",
-	"connection.authentication"
+	"connection:authentication"
 ];
 /**
 * 首屏覆盖层，一比一复刻官方 Web boot 覆盖层（`_boot_u7vgf_3` 那套）：
