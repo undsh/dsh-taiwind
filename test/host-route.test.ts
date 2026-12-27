@@ -11,7 +11,7 @@ import * as taiwind from '../src/index'
 
 /**
  * 真实宿主链路：0.2.3 起 WebServer 在派发前按路由的 `auth` 策略走
- * `webserver/authorize`，凭据校验来自 `connection.authentication`。
+ * `webserver/authorize`，凭据校验来自 `connection:authentication`。
  * 这条用例把真实的 WebServer 与 Connection 装起来，确认样式表路由
  * 既不是匿名可取，也不会因为插件自己校验凭据而 400。
  */
@@ -169,5 +169,5 @@ it('refuses to serve a different graph on an occupied stylesheet URL', async () 
 })
 
 it('declares the authentication service and a required-auth route', () => {
-  expect(taiwind.inject).toEqual(['clientModules', 'webServer', 'connection.authentication'])
+  expect(taiwind.inject).toEqual(['clientModules', 'webServer', 'connection:authentication'])
 })
