@@ -731,3 +731,177 @@ it('adopts the boot style, conditionally refreshes it, preserves it on failure, 
   expect(fetcher).toHaveBeenCalledTimes(4)
   expect(vi.getTimerCount()).toBe(0)
 })
+
+function stubStylesheetDom(initialText: string, initialEtag = '') {
+  const style = { dataset: initialEtag ? { etag: initialEtag } : {}, textContent: initialText, remove: vi.fn() }
+  const bootStyle = { remove: vi.fn() }
+  const bootRoot = { remove: vi.fn() }
+  vi.stubGlobal('document', {
+    baseURI: 'https://example.test/prefix/',
+    head: {
+      querySelector: (selector: string) => selector.startsWith('style') ? style : null,
+      append: vi.fn(),
+    },
+    getElementById: (id: string) => id === 'dsh-taiwind-boot-style' ? bootStyle : bootRoot,
+    createElement: vi.fn(() => style),
+  })
+  return { style, bootStyle, bootRoot }
+}
+
+function errorResponseWithStream(status: number, text = 'error body') {
+  let cancelCalls = 0
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(text))
+    },
+    cancel() {
+      cancelCalls += 1
+    },
+  })
+  return { response: new Response(stream, { status }), cancelCalls: () => cancelCalls }
+}
+
+it('cancels error response bodies on 401/403/404/500, keeps style and ETag, and recovers on 200', async () => {
+  const { style, bootStyle, bootRoot } = stubStylesheetDom('.initial {}', '"initial"')
+  const failures = [401, 403, 404, 500].map(status => ({ status, ...errorResponseWithStream(status) }))
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(new Response('.first {}', { headers: { ETag: '"one"' } }))
+  for (const failure of failures)
+    fetcher.mockResolvedValueOnce(failure.response)
+  fetcher.mockResolvedValueOnce(new Response('.recovered {}', { headers: { ETag: '"two"' } }))
+  vi.stubGlobal('fetch', fetcher)
+  vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+  const sync = graphSync()
+  disposers.push(mountStyles(sync.ctx))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(style.textContent).toBe('.first {}')
+
+  for (let i = 0; i < failures.length; i++) {
+    const { status } = failures[i]
+    sync.settle()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(failures[i].cancelCalls()).toBe(1)
+    expect(style.textContent).toBe('.first {}')
+    expect(console.warn).toHaveBeenLastCalledWith(`dsh-taiwind: Stylesheet request failed (${status}); keeping previous stylesheet`)
+    expect(bootStyle.remove).toHaveBeenCalled()
+    expect(bootRoot.remove).toHaveBeenCalled()
+    // 失败不推进 ETag：本次与下一次条件请求仍带上一次成功响应的 ETag。
+    expect(fetcher.mock.calls[i + 1][1].headers).toEqual({ 'If-None-Match': '"one"' })
+  }
+
+  sync.settle()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(fetcher).toHaveBeenCalledTimes(6)
+  expect(fetcher.mock.calls[5][1].headers).toEqual({ 'If-None-Match': '"one"' })
+  expect(style.textContent).toBe('.recovered {}')
+
+  sync.settle()
+  fetcher.mockResolvedValueOnce(new Response(null, { status: 304 }))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(fetcher.mock.calls[6][1].headers).toEqual({ 'If-None-Match': '"two"' })
+  expect(style.textContent).toBe('.recovered {}')
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('leaves 304 responses without reading body, cancelling, or updating style and ETag', async () => {
+  const { style } = stubStylesheetDom('.one {}', '"one"')
+  const first304 = new Response(null, { status: 304 })
+  const firstText = vi.spyOn(first304, 'text')
+  const second304 = new Response(null, { status: 304 })
+  const secondText = vi.spyOn(second304, 'text')
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(first304)
+    .mockResolvedValueOnce(new Response('.two {}', { headers: { ETag: '"two"' } }))
+    .mockResolvedValueOnce(second304)
+  vi.stubGlobal('fetch', fetcher)
+  vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+  const sync = graphSync()
+  disposers.push(mountStyles(sync.ctx))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(first304.body).toBeNull()
+  expect(firstText).not.toHaveBeenCalled()
+  expect(style.textContent).toBe('.one {}')
+  expect(console.warn).not.toHaveBeenCalled()
+
+  sync.settle()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(fetcher.mock.calls[1][1].headers).toEqual({ 'If-None-Match': '"one"' })
+  expect(style.textContent).toBe('.two {}')
+
+  sync.settle()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(fetcher.mock.calls[2][1].headers).toEqual({ 'If-None-Match': '"two"' })
+  expect(secondText).not.toHaveBeenCalled()
+  expect(style.textContent).toBe('.two {}')
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('swallows cancel() rejection without unhandled rejection and keeps the original error path', async () => {
+  const { style } = stubStylesheetDom('.before {}')
+  const failing = new Response('failure body', { status: 500 })
+  const cancelSpy = vi.spyOn(failing.body!, 'cancel').mockRejectedValue(new Error('cancel failed'))
+  const unhandled: unknown[] = []
+  const onUnhandled = (reason: unknown): void => {
+    unhandled.push(reason)
+  }
+  process.on('unhandledRejection', onUnhandled)
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(failing)
+    .mockResolvedValueOnce(new Response('.after {}', { headers: { ETag: '"ok"' } }))
+  vi.stubGlobal('fetch', fetcher)
+  vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+  try {
+    const sync = graphSync()
+    disposers.push(mountStyles(sync.ctx))
+    await vi.advanceTimersByTimeAsync(0)
+    for (let i = 0; i < 5; i++)
+      await Promise.resolve()
+    expect(cancelSpy).toHaveBeenCalledOnce()
+    expect(style.textContent).toBe('.before {}')
+    expect(console.warn).toHaveBeenCalledExactlyOnceWith('dsh-taiwind: Stylesheet request failed (500); keeping previous stylesheet')
+
+    sync.settle()
+    await vi.advanceTimersByTimeAsync(0)
+    for (let i = 0; i < 5; i++)
+      await Promise.resolve()
+    expect(unhandled).toEqual([])
+    expect(style.textContent).toBe('.after {}')
+  }
+  finally {
+    process.off('unhandledRejection', onUnhandled)
+  }
+})
+
+it('consumes error responses when body is null or missing and tolerates text-less mocks', async () => {
+  const { style } = stubStylesheetDom('.kept {}')
+  const nullBodyResponse = new Response('body text', { status: 404 })
+  Object.defineProperty(nullBodyResponse, 'body', { value: null })
+  const textSpy = vi.spyOn(nullBodyResponse, 'text')
+  const textlessMock = { ok: false, status: 502, body: null, headers: new Headers() } as unknown as Response
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(nullBodyResponse)
+    .mockResolvedValueOnce(textlessMock)
+    .mockResolvedValueOnce(new Response('.restored {}', { headers: { ETag: '"ok"' } }))
+  vi.stubGlobal('fetch', fetcher)
+  vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+  const sync = graphSync()
+  disposers.push(mountStyles(sync.ctx))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(textSpy).toHaveBeenCalledTimes(1)
+  expect(style.textContent).toBe('.kept {}')
+  expect(console.warn).toHaveBeenLastCalledWith('dsh-taiwind: Stylesheet request failed (404); keeping previous stylesheet')
+
+  sync.settle()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(style.textContent).toBe('.kept {}')
+  expect(console.warn).toHaveBeenLastCalledWith('dsh-taiwind: Stylesheet request failed (502); keeping previous stylesheet')
+
+  sync.settle()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(style.textContent).toBe('.restored {}')
+  expect(vi.getTimerCount()).toBe(0)
+})
