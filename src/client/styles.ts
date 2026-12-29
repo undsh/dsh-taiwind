@@ -1,6 +1,18 @@
 import type { ClientContext } from './types'
 import { BOOT_ROOT_ID, BOOT_STYLE_ID, LINK_SELECTOR, PLUGIN_ID, STYLE_SELECTOR, STYLESHEET_PATH } from '../constants'
 
+async function discardResponseBody(response: Response): Promise<void> {
+  try {
+    if (response.body)
+      await response.body.cancel()
+    else if (typeof response.text === 'function')
+      await response.text()
+  }
+  catch {
+    // 取消或消费失败不能覆盖原有的请求失败降级路径。
+  }
+}
+
 /**
  * 接管首屏样式标签，之后只按插件图同步状态做条件刷新：
  * 没有定时器，也没有周期请求，闲时一个字节都不发。
@@ -45,8 +57,10 @@ export function mountStyles(ctx: ClientContext): () => void {
         signal: request.signal,
       })
       if (response.status !== 304) {
-        if (!response.ok)
+        if (!response.ok) {
+          await discardResponseBody(response)
           throw new Error(`Stylesheet request failed (${response.status})`)
+        }
         const css = await response.text()
         if (!disposed) {
           if (style.textContent !== css)
